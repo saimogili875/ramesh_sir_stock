@@ -1,0 +1,77 @@
+# Personal Nifty Options Dashboard
+
+A local-first Nifty options analytics dashboard and trade journal built with **Python, FastAPI, SQLite (SQLAlchemy), Jinja2, vanilla JavaScript, and Chart.js**.
+
+## Folder Structure
+
+```text
+.
+├── app/
+│   ├── __init__.py
+│   ├── calc.py          # Pure option math (BE, cost, ROI %, intrinsic, time value, payoff)
+│   ├── config.py        # Loads .env settings (LOT_SIZE, DATABASE_URL, Upstox keys)
+│   ├── database.py      # SQLite engine and session setup
+│   ├── main.py          # FastAPI routes, WebSocket stream, Upstox OAuth & fetch
+│   ├── market_hours.py  # IST market hours check (Mon-Fri, 09:15-15:30 IST)
+│   ├── models.py        # SQLAlchemy models (OptionRow, Trade, AppSetting)
+│   ├── schemas.py       # Pydantic request/response schemas
+│   └── upstox.py        # Upstox API v2 OAuth & option chain client
+├── static/
+│   ├── dashboard.js     # Dashboard table, filters, manual/CSV entry, WebSocket client
+│   ├── style.css        # Dashboard & journal styling (ITM/ATM/OTM colors)
+│   └── trades.js        # Trade journal & Chart.js payoff chart
+├── templates/
+│   ├── base.html
+│   ├── dashboard.html
+│   └── trades.html
+├── tests/
+│   ├── test_api.py
+│   ├── test_calc.py
+│   └── test_upstox.py
+├── .env.example
+└── requirements.txt
+```
+
+## Setup Steps
+
+1. **Create and activate a virtual environment** (recommended):
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   ```
+
+2. **Install dependencies**:
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+3. **Configure environment variables**:
+   ```bash
+   cp .env.example .env
+   ```
+   Edit `.env` if you want to connect Upstox:
+   - `LOT_SIZE=65` (default Nifty lot size, configurable)
+   - `UPSTOX_API_KEY=...`
+   - `UPSTOX_API_SECRET=...`
+   - `UPSTOX_REDIRECT_URI=http://127.0.0.1:8000/auth/callback`
+
+   In your Upstox Developer App settings, set the Redirect URI to `http://127.0.0.1:8000/auth/callback`.
+
+4. **Run the app locally**:
+   ```bash
+   uvicorn app.main:app --reload
+   ```
+   Open `http://127.0.0.1:8000` in your browser.
+
+## Using the Dashboard
+
+- **Upstox Live Mode**: Click **Upstox Login** once per trading day to complete OAuth login. During market hours (9:15 AM – 3:30 PM IST, Mon–Fri), the dashboard fetches the Nifty option chain and pushes live updates over WebSocket every 5 seconds. When the token expires the next day (or if Upstox returns a 401), click **Re-login Upstox**.
+- **Market Closed**: Outside market hours, the dashboard displays the last saved data with a **Market Closed** badge.
+- **Manual / CSV Fallback**: Click **+ Manual / CSV** to add individual contracts, import a CSV (`expiry,strike,option_type,ltp,oi,nifty_spot`), or load sample data without needing Upstox credentials.
+- **Trade Journal**: Open **Trade Journal** in the top navigation bar to log BUY/SELL option trades, track realized and unrealized P&L, and view a Chart.js expiry payoff chart for each position.
+
+## Running Tests
+
+```bash
+python3 -m pytest -v
+```

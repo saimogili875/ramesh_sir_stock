@@ -1,0 +1,97 @@
+"""Pydantic schemas for request validation and API responses."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field, field_validator
+
+
+class OptionRowIn(BaseModel):
+    expiry: str = Field(..., min_length=1, max_length=32)
+    strike: float = Field(..., gt=0)
+    option_type: Literal["CE", "PE"]
+    ltp: Optional[float] = Field(default=None, ge=0)
+    oi: Optional[int] = Field(default=None, ge=0)
+    nifty_spot: Optional[float] = Field(default=None, gt=0)
+
+    @field_validator("option_type", mode="before")
+    @classmethod
+    def normalize_type(cls, value: str) -> str:
+        return str(value).strip().upper()
+
+    @field_validator("expiry", mode="before")
+    @classmethod
+    def strip_expiry(cls, value: str) -> str:
+        return str(value).strip()
+
+
+class OptionRowComputed(BaseModel):
+    id: int
+    expiry: str
+    strike: float
+    option_type: str
+    ltp: Optional[float]
+    oi: Optional[int]
+    nifty_spot: Optional[float]
+    source: str
+    updated_at: datetime
+    break_even: Optional[float]
+    cost: Optional[float]
+    value_at_target: Optional[float]
+    roi_pct: Optional[float]
+    profit: Optional[float]
+    intrinsic: Optional[float]
+    time_value: Optional[float]
+    moneyness: Optional[str] = None
+    is_atm: bool = False
+
+
+class OptionsResponse(BaseModel):
+    market_open: bool
+    market_label: str
+    lot_size: int
+    nifty_spot: Optional[float]
+    atm_strike: Optional[float]
+    target_nifty: Optional[float]
+    selected_expiry: Optional[str]
+    expiries: list[str]
+    rows: list[OptionRowComputed]
+
+
+class TradeIn(BaseModel):
+    expiry: str = Field(..., min_length=1, max_length=32)
+    strike: float = Field(..., gt=0)
+    option_type: Literal["CE", "PE"]
+    side: Literal["BUY", "SELL"] = "BUY"
+    entry_price: float = Field(..., ge=0)
+    lots: int = Field(default=1, ge=1)
+    lot_size: int = Field(default=65, ge=1)
+    notes: Optional[str] = None
+
+    @field_validator("option_type", "side", mode="before")
+    @classmethod
+    def upper_str(cls, value: str) -> str:
+        return str(value).strip().upper()
+
+
+class TradeCloseIn(BaseModel):
+    exit_price: float = Field(..., ge=0)
+
+
+class TradeOut(BaseModel):
+    id: int
+    expiry: str
+    strike: float
+    option_type: str
+    side: str
+    entry_price: float
+    lots: int
+    lot_size: int
+    exit_price: Optional[float]
+    status: str
+    notes: Optional[str]
+    created_at: datetime
+    closed_at: Optional[datetime]
+    pnl: Optional[float] = None

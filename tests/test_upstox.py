@@ -1,0 +1,160 @@
+"""Tests for Phase 5: Upstox OAuth, option chain parsing, error handling, and WebSocket."""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app import main as main_module
+from app.database import Base, get_db
+from app.main import app
+from app.upstox import UpstoxError, parse_upstox_option_chain
+
+
+@pytest.fixture()
+def client():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
+
+
+def test_parse_upstox_option_chain_with_missing_values():
+    sample_payload = {
+        "data": [
+            {
+                "expiry": "2026-12-10",
+                "strike_price": 25800,
+                "underlying_spot_price": 25810.5,
+                "call_options": {"market_data": {"ltp": 127.0, "oi": 150000}},
+                "put_options": {"market_data": {"ltp": None, "oi": None}},
+            }
+        ]
+    }
+    items, spot, expiry = parse_upstox_option_chain(sample_payload)
+    assert spot == 25810.5
+    assert expiry == "2026-12-10"
+    assert len(items) == 2
+    assert items[0].option_type == "CE"
+    assert items[0].ltp == 127.0
+    assert items[1].option_type == "PE"
+    assert items[1].ltp is None
+
+
+def test_auth_callback_and_status(client: TestClient, monkeypatch):
+    async def fake_exchange(code: str):
+        assert code == "test-code"
+        return "daily-token-123"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+
+    resp = client.get("/auth/callback?code=test-code", follow_redirects=False)
+    assert resp.status_code == 307
+    assert resp.headers["location"] == "/?auth=ok"
+
+    status = client.get("/auth/status").json()
+    assert status["connected"] is True
+    assert status["needs_relogin"] is False
+
+
+def test_trades_redirect_uri_handles_oauth_code(client: TestClient, monkeypatch):
+    async def fake_exchange(code: str):
+        assert code == "trades-code"
+        return "daily-token-456"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+
+    resp = client.get("/trades?code=trades-code", follow_redirects=False)
+    assert resp.status_code == 307
+    assert resp.headers["location"] == "/?auth=ok"
+    assert client.get("/auth/status").json()["connected"] is True
+
+
+def test_upstox_fetch_success_and_error_handling(client: TestClient, monkeypatch):
+    # First seed token via callback
+    async def fake_exchange(code: str):
+        return "daily-token-123"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+    client.get("/auth/callback?code=abc", follow_redirects=False)
+
+    # 1) Successful fetch
+    async def fake_fetch(access_token: str, expiry_date=None):
+        assert access_token == "daily-token-123"
+        items, spot, exp = parse_upstox_option_chain(
+            {
+                "data": [
+                    {
+                        "expiry": "2026-12-10",
+                        "strike_price": 25800,
+                        "underlying_spot_price": 25810,
+                        "call_options": {"market_data": {"ltp": 127.0, "oi": 1000}},
+                        "put_options": {"market_data": {"ltp": 68.3, "oi": 2000}},
+                    }
+                ]
+            }
+        )
+        return items, spot, exp
+
+    monkeypatch.setattr(main_module, "fetch_option_chain", fake_fetch)
+    resp = client.post("/api/upstox/fetch")
+    assert resp.status_code == 200
+    assert resp.json()["saved"] == 2
+
+    # 2) Rate limit (429) -> keeps token, returns clear message
+    async def fake_rate_limit(access_token: str, expiry_date=None):
+        raise UpstoxError("Rate limit", status_code=429, rate_limited=True)
+
+    monkeypatch.setattr(main_module, "fetch_option_chain", fake_rate_limit)
+    rl_resp = client.post("/api/upstox/fetch")
+    assert rl_resp.status_code == 429
+    assert rl_resp.json()["detail"]["rate_limited"] is True
+    assert client.get("/auth/status").json()["connected"] is True
+
+    # 3) Token expired (401) -> clears token and flags needs_relogin
+    async def fake_expired(access_token: str, expiry_date=None):
+        raise UpstoxError("Expired", status_code=401, needs_relogin=True)
+
+    monkeypatch.setattr(main_module, "fetch_option_chain", fake_expired)
+    exp_resp = client.post("/api/upstox/fetch")
+    assert exp_resp.status_code == 401
+    assert exp_resp.json()["detail"]["needs_relogin"] is True
+    assert client.get("/auth/status").json()["connected"] is False
+
+
+def test_websocket_streams_saved_options(client: TestClient):
+    client.post(
+        "/api/options/manual",
+        json={
+            "expiry": "2026-12-10",
+            "strike": 25800,
+            "option_type": "CE",
+            "ltp": 127.0,
+            "nifty_spot": 25810.0,
+        },
+    )
+
+    with client.websocket_connect("/ws/options?interval=2") as ws:
+        msg = ws.receive_json()
+        assert msg["selected_expiry"] == "2026-12-10"
+        assert len(msg["rows"]) == 1
+        assert msg["rows"][0]["break_even"] == 25927.0
+        assert "market_label" in msg

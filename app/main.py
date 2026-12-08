@@ -1,0 +1,634 @@
+"""FastAPI application for the personal Nifty options dashboard."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+from urllib.parse import quote
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.calc import compute_option_metrics, payoff_curve
+from app.config import settings
+from app.database import get_db, init_db
+from app.market_hours import is_market_open, market_status_label
+from app.models import OptionRow, Trade
+from app.schemas import (
+    OptionRowComputed,
+    OptionRowIn,
+    OptionsResponse,
+    TradeCloseIn,
+    TradeIn,
+    TradeOut,
+)
+from app.upstox import (
+    UpstoxError,
+    build_login_url,
+    clear_access_token,
+    exchange_code_for_token,
+    fetch_option_chain,
+    get_token_status,
+    save_access_token,
+)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="Nifty Options Dashboard", lifespan=lifespan)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def upsert_option_rows(
+    db: Session, items: list[OptionRowIn], source: str = "manual"
+) -> int:
+    """Insert or update OptionRow records keyed by (expiry, strike, option_type)."""
+    now = _utcnow()
+    count = 0
+    for item in items:
+        existing = db.execute(
+            select(OptionRow).where(
+                OptionRow.expiry == item.expiry,
+                OptionRow.strike == item.strike,
+                OptionRow.option_type == item.option_type,
+            )
+        ).scalar_one_or_none()
+
+        if existing is None:
+            db.add(
+                OptionRow(
+                    expiry=item.expiry,
+                    strike=item.strike,
+                    option_type=item.option_type,
+                    ltp=item.ltp,
+                    oi=item.oi,
+                    nifty_spot=item.nifty_spot,
+                    source=source,
+                    updated_at=now,
+                )
+            )
+        else:
+            existing.ltp = item.ltp
+            existing.oi = item.oi
+            if item.nifty_spot is not None:
+                existing.nifty_spot = item.nifty_spot
+            existing.source = source
+            existing.updated_at = now
+        count += 1
+
+    db.commit()
+    return count
+
+
+def _determine_atm_strike(
+    strikes: list[float], nifty_spot: Optional[float]
+) -> Optional[float]:
+    if not strikes or nifty_spot is None:
+        return None
+    return min(strikes, key=lambda s: abs(s - nifty_spot))
+
+
+def _moneyness(
+    option_type: str, strike: float, atm_strike: Optional[float]
+) -> Optional[str]:
+    if atm_strike is None:
+        return None
+    if strike == atm_strike:
+        return "ATM"
+    if option_type == "CE":
+        return "ITM" if strike < atm_strike else "OTM"
+    return "ITM" if strike > atm_strike else "OTM"
+
+
+def _compute_trade_pnl(trade: Trade, current_ltp: Optional[float] = None) -> Optional[float]:
+    ref_price = trade.exit_price if trade.status == "CLOSED" else current_ltp
+    if ref_price is None:
+        return None
+    diff = ref_price - trade.entry_price if trade.side == "BUY" else trade.entry_price - ref_price
+    return round(diff * trade.lots * trade.lot_size, 2)
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "dashboard.html",
+        {
+            "active_page": "dashboard",
+            "default_lot_size": settings.lot_size,
+            "market_open": is_market_open(),
+            "market_label": market_status_label(),
+        },
+    )
+
+
+@app.get("/trades", response_class=HTMLResponse)
+async def trades_page(
+    request: Request,
+    code: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    if error:
+        return RedirectResponse(url=f"/?auth_error={quote(error)}")
+    if code:
+        try:
+            token = await exchange_code_for_token(code)
+            save_access_token(db, token)
+        except UpstoxError as exc:
+            return RedirectResponse(url=f"/?auth_error={quote(exc.message)}")
+        return RedirectResponse(url="/?auth=ok")
+
+    return templates.TemplateResponse(
+        request,
+        "trades.html",
+        {
+            "active_page": "trades",
+            "default_lot_size": settings.lot_size,
+            "market_open": is_market_open(),
+            "market_label": market_status_label(),
+        },
+    )
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "market_open": is_market_open(),
+        "market_label": market_status_label(),
+    }
+
+
+def _build_options_response(
+    db: Session,
+    expiry: Optional[str] = None,
+    target_nifty: Optional[float] = None,
+    nifty_spot: Optional[float] = None,
+    lot_size: int = settings.lot_size,
+) -> OptionsResponse:
+    expiries = list(
+        db.execute(select(OptionRow.expiry).distinct().order_by(OptionRow.expiry)).scalars()
+    )
+    selected_expiry = expiry if expiry in expiries else (expiries[0] if expiries else None)
+
+    rows_db: list[OptionRow] = []
+    if selected_expiry is not None:
+        rows_db = list(
+            db.execute(
+                select(OptionRow)
+                .where(OptionRow.expiry == selected_expiry)
+                .order_by(OptionRow.strike, OptionRow.option_type)
+            ).scalars()
+        )
+
+    effective_spot = nifty_spot
+    if effective_spot is None:
+        for r in rows_db:
+            if r.nifty_spot is not None:
+                effective_spot = r.nifty_spot
+                break
+
+    effective_target = target_nifty if target_nifty is not None else effective_spot
+    atm_strike = _determine_atm_strike([r.strike for r in rows_db], effective_spot)
+
+    computed_rows: list[OptionRowComputed] = []
+    for r in rows_db:
+        metrics = compute_option_metrics(
+            option_type=r.option_type,
+            strike=r.strike,
+            ltp=r.ltp,
+            nifty_spot=effective_spot,
+            target_nifty=effective_target,
+            lot_size=lot_size,
+        )
+        computed_rows.append(
+            OptionRowComputed(
+                id=r.id,
+                expiry=r.expiry,
+                strike=r.strike,
+                option_type=r.option_type,
+                ltp=r.ltp,
+                oi=r.oi,
+                nifty_spot=r.nifty_spot,
+                source=r.source,
+                updated_at=r.updated_at,
+                break_even=metrics["break_even"],
+                cost=metrics["cost"],
+                value_at_target=metrics["value_at_target"],
+                roi_pct=metrics["roi_pct"],
+                profit=metrics["profit"],
+                intrinsic=metrics["intrinsic"],
+                time_value=metrics["time_value"],
+                moneyness=_moneyness(r.option_type, r.strike, atm_strike),
+                is_atm=(atm_strike is not None and r.strike == atm_strike),
+            )
+        )
+
+    return OptionsResponse(
+        market_open=is_market_open(),
+        market_label=market_status_label(),
+        lot_size=lot_size,
+        nifty_spot=effective_spot,
+        atm_strike=atm_strike,
+        target_nifty=effective_target,
+        selected_expiry=selected_expiry,
+        expiries=expiries,
+        rows=computed_rows,
+    )
+
+
+@app.get("/api/options", response_model=OptionsResponse)
+def get_options(
+    expiry: Optional[str] = Query(default=None),
+    target_nifty: Optional[float] = Query(default=None, gt=0),
+    nifty_spot: Optional[float] = Query(default=None, gt=0),
+    lot_size: int = Query(default=settings.lot_size, gt=0),
+    db: Session = Depends(get_db),
+):
+    return _build_options_response(
+        db=db,
+        expiry=expiry,
+        target_nifty=target_nifty,
+        nifty_spot=nifty_spot,
+        lot_size=lot_size,
+    )
+
+
+@app.post("/api/options/manual")
+def add_options_manual(
+    payload: list[OptionRowIn] | OptionRowIn,
+    db: Session = Depends(get_db),
+):
+    items = payload if isinstance(payload, list) else [payload]
+    if not items:
+        raise HTTPException(status_code=400, detail="No option rows provided.")
+    saved = upsert_option_rows(db, items, source="manual")
+    return {"saved": saved, "source": "manual"}
+
+
+def _parse_optional_float(raw: Optional[str]) -> Optional[float]:
+    if raw is None or raw.strip() == "":
+        return None
+    return float(raw.strip())
+
+
+def _parse_optional_int(raw: Optional[str]) -> Optional[int]:
+    if raw is None or raw.strip() == "":
+        return None
+    return int(float(raw.strip()))
+
+
+@app.post("/api/options/csv")
+async def upload_options_csv(
+    file: Optional[UploadFile] = File(default=None),
+    csv_text: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+):
+    if file is not None:
+        raw_bytes = await file.read()
+        content = raw_bytes.decode("utf-8-sig", errors="replace")
+    elif csv_text is not None:
+        content = csv_text
+    else:
+        raise HTTPException(status_code=400, detail="Provide a CSV file or csv_text.")
+
+    reader = csv.DictReader(io.StringIO(content.strip()))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="CSV appears empty or missing headers.")
+
+    normalized_fields = {f.strip().lower(): f for f in reader.fieldnames if f}
+    required = {"expiry", "strike", "option_type"}
+    if not required.issubset(normalized_fields.keys()):
+        raise HTTPException(
+            status_code=400,
+            detail="CSV must include columns: expiry, strike, option_type (optional: ltp, oi, nifty_spot).",
+        )
+
+    valid_items: list[OptionRowIn] = []
+    errors: list[str] = []
+
+    for idx, row in enumerate(reader, start=2):
+        try:
+            lowered = {k.strip().lower(): v for k, v in row.items() if k}
+            valid_items.append(
+                OptionRowIn(
+                    expiry=lowered["expiry"],
+                    strike=float(lowered["strike"]),
+                    option_type=lowered["option_type"],
+                    ltp=_parse_optional_float(lowered.get("ltp")),
+                    oi=_parse_optional_int(lowered.get("oi")),
+                    nifty_spot=_parse_optional_float(lowered.get("nifty_spot")),
+                )
+            )
+        except Exception as exc:
+            errors.append(f"Row {idx}: {exc}")
+
+    if not valid_items:
+        raise HTTPException(status_code=400, detail={"message": "No valid rows found.", "errors": errors})
+
+    saved = upsert_option_rows(db, valid_items, source="csv")
+    return {"saved": saved, "skipped": len(errors), "errors": errors, "source": "csv"}
+
+
+@app.delete("/api/options")
+def clear_options(expiry: Optional[str] = Query(default=None), db: Session = Depends(get_db)):
+    query = db.query(OptionRow)
+    if expiry:
+        query = query.filter(OptionRow.expiry == expiry)
+    deleted = query.delete()
+    db.commit()
+    return {"deleted": deleted}
+
+
+@app.get("/api/trades", response_model=list[TradeOut])
+def list_trades(db: Session = Depends(get_db)):
+    trades = list(db.execute(select(Trade).order_by(Trade.created_at.desc())).scalars())
+    option_ltp_map: dict[tuple[str, float, str], Optional[float]] = {}
+    for opt in db.execute(select(OptionRow)).scalars():
+        option_ltp_map[(opt.expiry, opt.strike, opt.option_type)] = opt.ltp
+
+    result: list[TradeOut] = []
+    for t in trades:
+        current_ltp = option_ltp_map.get((t.expiry, t.strike, t.option_type))
+        result.append(
+            TradeOut(
+                id=t.id,
+                expiry=t.expiry,
+                strike=t.strike,
+                option_type=t.option_type,
+                side=t.side,
+                entry_price=t.entry_price,
+                lots=t.lots,
+                lot_size=t.lot_size,
+                exit_price=t.exit_price,
+                status=t.status,
+                notes=t.notes,
+                created_at=t.created_at,
+                closed_at=t.closed_at,
+                pnl=_compute_trade_pnl(t, current_ltp),
+            )
+        )
+    return result
+
+
+@app.post("/api/trades", response_model=TradeOut, status_code=201)
+def create_trade(payload: TradeIn, db: Session = Depends(get_db)):
+    trade = Trade(
+        expiry=payload.expiry,
+        strike=payload.strike,
+        option_type=payload.option_type,
+        side=payload.side,
+        entry_price=payload.entry_price,
+        lots=payload.lots,
+        lot_size=payload.lot_size,
+        notes=payload.notes,
+    )
+    db.add(trade)
+    db.commit()
+    db.refresh(trade)
+    return TradeOut(
+        id=trade.id,
+        expiry=trade.expiry,
+        strike=trade.strike,
+        option_type=trade.option_type,
+        side=trade.side,
+        entry_price=trade.entry_price,
+        lots=trade.lots,
+        lot_size=trade.lot_size,
+        exit_price=trade.exit_price,
+        status=trade.status,
+        notes=trade.notes,
+        created_at=trade.created_at,
+        closed_at=trade.closed_at,
+        pnl=None,
+    )
+
+
+@app.patch("/api/trades/{trade_id}/close", response_model=TradeOut)
+def close_trade(trade_id: int, payload: TradeCloseIn, db: Session = Depends(get_db)):
+    trade = db.get(Trade, trade_id)
+    if trade is None:
+        raise HTTPException(status_code=404, detail="Trade not found.")
+    trade.exit_price = payload.exit_price
+    trade.status = "CLOSED"
+    trade.closed_at = _utcnow()
+    db.commit()
+    db.refresh(trade)
+    return TradeOut(
+        id=trade.id,
+        expiry=trade.expiry,
+        strike=trade.strike,
+        option_type=trade.option_type,
+        side=trade.side,
+        entry_price=trade.entry_price,
+        lots=trade.lots,
+        lot_size=trade.lot_size,
+        exit_price=trade.exit_price,
+        status=trade.status,
+        notes=trade.notes,
+        created_at=trade.created_at,
+        closed_at=trade.closed_at,
+        pnl=_compute_trade_pnl(trade),
+    )
+
+
+@app.delete("/api/trades/{trade_id}")
+def delete_trade(trade_id: int, db: Session = Depends(get_db)):
+    trade = db.get(Trade, trade_id)
+    if trade is None:
+        raise HTTPException(status_code=404, detail="Trade not found.")
+    db.delete(trade)
+    db.commit()
+    return {"deleted": trade_id}
+
+
+@app.get("/api/trades/{trade_id}/payoff")
+def get_trade_payoff(
+    trade_id: int,
+    span: int = Query(default=500, ge=100, le=2000),
+    step: int = Query(default=50, ge=10, le=200),
+    db: Session = Depends(get_db),
+):
+    trade = db.get(Trade, trade_id)
+    if trade is None:
+        raise HTTPException(status_code=404, detail="Trade not found.")
+    curve = payoff_curve(
+        option_type=trade.option_type,
+        side=trade.side,
+        strike=trade.strike,
+        entry_price=trade.entry_price,
+        lots=trade.lots,
+        lot_size=trade.lot_size,
+        span=span,
+        step=step,
+    )
+    return {
+        "trade_id": trade.id,
+        "label": f"{trade.side} {int(trade.strike)} {trade.option_type} ({trade.expiry}) @ {trade.entry_price}",
+        "break_even": curve["break_even"],
+        "points": curve["points"],
+    }
+
+
+@app.get("/auth/status")
+def auth_status(db: Session = Depends(get_db)):
+    status = get_token_status(db)
+    return {
+        "configured": status["configured"],
+        "connected": status["connected"],
+        "token_date": status["token_date"],
+        "needs_relogin": status["needs_relogin"],
+    }
+
+
+@app.get("/auth/login")
+def auth_login():
+    try:
+        url = build_login_url()
+    except UpstoxError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return RedirectResponse(url=url)
+
+
+@app.get("/auth/callback")
+async def auth_callback(
+    code: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    if error:
+        return RedirectResponse(url=f"/?auth_error={quote(error)}")
+    if not code:
+        return RedirectResponse(url="/?auth_error=Missing+authorization+code")
+
+    try:
+        token = await exchange_code_for_token(code)
+        save_access_token(db, token)
+    except UpstoxError as exc:
+        return RedirectResponse(url=f"/?auth_error={quote(exc.message)}")
+
+    return RedirectResponse(url="/?auth=ok")
+
+
+@app.post("/auth/logout")
+def auth_logout(db: Session = Depends(get_db)):
+    clear_access_token(db)
+    return {"connected": False}
+
+
+@app.post("/api/upstox/fetch")
+async def upstox_fetch(
+    expiry: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    status = get_token_status(db)
+    if not status["token"]:
+        raise HTTPException(
+            status_code=401,
+            detail={"message": "Upstox not connected. Please log in first.", "needs_relogin": True},
+        )
+    try:
+        items, spot, resolved_expiry = await fetch_option_chain(
+            access_token=status["token"], expiry_date=expiry
+        )
+    except UpstoxError as exc:
+        if exc.needs_relogin:
+            clear_access_token(db)
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "message": exc.message,
+                "needs_relogin": exc.needs_relogin,
+                "rate_limited": exc.rate_limited,
+            },
+        ) from exc
+
+    saved = upsert_option_rows(db, items, source="upstox")
+    return {"saved": saved, "nifty_spot": spot, "expiry": resolved_expiry}
+
+
+@app.websocket("/ws/options")
+async def ws_options(
+    websocket: WebSocket,
+    expiry: Optional[str] = Query(default=None),
+    target_nifty: Optional[float] = Query(default=None),
+    nifty_spot: Optional[float] = Query(default=None),
+    lot_size: int = Query(default=settings.lot_size),
+    interval: int = Query(default=5, ge=2, le=60),
+    db: Session = Depends(get_db),
+):
+    await websocket.accept()
+    current_expiry = expiry
+    current_target = target_nifty
+    current_spot = nifty_spot
+    current_lot = lot_size if lot_size > 0 else settings.lot_size
+
+    try:
+        while True:
+            db.expire_all()
+            warning: Optional[str] = None
+            needs_relogin = False
+
+            status = get_token_status(db)
+            if is_market_open() and status["token"] and not status["needs_relogin"]:
+                try:
+                    items, _, resolved = await fetch_option_chain(
+                        access_token=status["token"], expiry_date=current_expiry
+                    )
+                    upsert_option_rows(db, items, source="upstox")
+                    if current_expiry is None and resolved:
+                        current_expiry = resolved
+                except UpstoxError as exc:
+                    warning = exc.message
+                    needs_relogin = exc.needs_relogin
+                    if exc.needs_relogin:
+                        clear_access_token(db)
+
+            payload = _build_options_response(
+                db=db,
+                expiry=current_expiry,
+                target_nifty=current_target,
+                nifty_spot=current_spot,
+                lot_size=current_lot,
+            ).model_dump(mode="json")
+            payload["warning"] = warning
+            payload["needs_relogin"] = needs_relogin
+            payload["upstox_connected"] = bool(status["token"]) and not needs_relogin
+
+            await websocket.send_json(payload)
+            await asyncio.sleep(interval)
+    except WebSocketDisconnect:
+        return
+

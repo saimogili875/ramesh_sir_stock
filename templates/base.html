@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}Nifty Options Dashboard{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  {% block head_extra %}{% endblock %}
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-title">Nifty Options</span>
+        <span
+          id="market-badge"
+          class="badge {{ 'badge-open' if market_open else 'badge-closed' }}"
+        >
+          {{ market_label }}
+        </span>
+      </div>
+      <nav class="nav-links">
+        <a href="/" class="nav-link {{ 'active' if active_page == 'dashboard' else '' }}">Dashboard</a>
+        <a href="/trades" class="nav-link {{ 'active' if active_page == 'trades' else '' }}">Trade Journal</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="alert-banner" class="alert hidden" role="alert"></div>
+    {% block content %}{% endblock %}
+  </main>
+
+  {% block scripts %}{% endblock %}
+</body>
+</html>

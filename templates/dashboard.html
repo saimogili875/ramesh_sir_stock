@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% block title %}Option Chain — Nifty Options Dashboard{% endblock %}
+
+{% block content %}
+<section class="panel controls-panel">
+  <div class="controls-grid">
+    <label class="field">
+      <span>Expiry</span>
+      <select id="expiry-select">
+        <option value="">No expiries yet</option>
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Nifty Spot</span>
+      <input id="spot-input" type="number" step="0.05" placeholder="e.g. 25810" />
+    </label>
+
+    <label class="field">
+      <span>Target Nifty</span>
+      <input id="target-input" type="number" step="0.05" placeholder="e.g. 26100" />
+    </label>
+
+    <label class="field">
+      <span>Lot Size</span>
+      <input id="lot-input" type="number" min="1" step="1" value="{{ default_lot_size }}" />
+    </label>
+
+    <div class="controls-actions">
+      <button id="apply-btn" class="btn btn-primary" type="button">Apply</button>
+      <button id="sync-upstox-btn" class="btn btn-secondary" type="button">Sync Upstox</button>
+      <a id="upstox-login-btn" href="/auth/login" class="btn btn-secondary" style="text-decoration:none;">Upstox Login</a>
+      <button id="toggle-entry-btn" class="btn btn-secondary" type="button">+ Manual / CSV</button>
+    </div>
+  </div>
+
+  <div class="meta-strip">
+    <span>Spot: <strong id="meta-spot">—</strong></span>
+    <span>ATM Strike: <strong id="meta-atm">—</strong></span>
+    <span>Last Updated: <strong id="meta-updated">—</strong></span>
+    <span>Feed: <strong id="meta-feed">Connecting…</strong></span>
+    <span>Upstox: <strong id="meta-upstox">Checking…</strong></span>
+    <span id="meta-closed-note" class="muted hidden">Showing last saved data (Market Closed)</span>
+  </div>
+</section>
+
+<section id="entry-panel" class="panel hidden">
+  <div class="panel-header">
+    <h2>Manual &amp; CSV Data Entry</h2>
+    <div class="panel-actions">
+      <button id="load-sample-btn" class="btn btn-secondary btn-sm" type="button">Load Sample Data</button>
+      <button id="clear-data-btn" class="btn btn-danger btn-sm" type="button">Clear All Rows</button>
+    </div>
+  </div>
+
+  <div class="entry-grid">
+    <form id="manual-form" class="entry-card">
+      <h3>Add / Update Single Contract</h3>
+      <div class="form-grid">
+        <label class="field">
+          <span>Expiry</span>
+          <input name="expiry" type="text" value="2026-12-10" required />
+        </label>
+        <label class="field">
+          <span>Strike</span>
+          <input name="strike" type="number" step="50" value="25800" required />
+        </label>
+        <label class="field">
+          <span>Type</span>
+          <select name="option_type">
+            <option value="CE">CE</option>
+            <option value="PE">PE</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>LTP</span>
+          <input name="ltp" type="number" step="0.05" placeholder="127" />
+        </label>
+        <label class="field">
+          <span>OI</span>
+          <input name="oi" type="number" step="1" placeholder="150000" />
+        </label>
+        <label class="field">
+          <span>Nifty Spot</span>
+          <input name="nifty_spot" type="number" step="0.05" placeholder="25810" />
+        </label>
+      </div>
+      <button class="btn btn-primary" type="submit">Save Row</button>
+    </form>
+
+    <form id="csv-form" class="entry-card">
+      <h3>Import CSV</h3>
+      <p class="muted small-text">
+        Columns: <code>expiry,strike,option_type,ltp,oi,nifty_spot</code>
+      </p>
+      <textarea
+        id="csv-textarea"
+        name="csv_text"
+        rows="5"
+        placeholder="expiry,strike,option_type,ltp,oi,nifty_spot&#10;2026-12-10,25800,CE,127,150000,25810"
+      ></textarea>
+      <div class="csv-upload-row">
+        <input id="csv-file-input" type="file" accept=".csv,text/csv" />
+        <button class="btn btn-primary" type="submit">Import CSV</button>
+      </div>
+    </form>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="table-wrap">
+    <table class="option-table">
+      <thead>
+        <tr>
+          <th>Strike</th>
+          <th>CE / PE</th>
+          <th>Zone</th>
+          <th class="num">LTP</th>
+          <th class="num">OI</th>
+          <th class="num">Break-Even</th>
+          <th class="num">ROI %</th>
+          <th class="num">Cost (₹)</th>
+          <th class="num">Profit at Target (₹)</th>
+        </tr>
+      </thead>
+      <tbody id="options-tbody">
+        <tr>
+          <td colspan="9" class="empty-cell">Loading option data…</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/dashboard.js"></script>
+{% endblock %}

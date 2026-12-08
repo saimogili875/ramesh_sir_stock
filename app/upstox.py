@@ -1,0 +1,260 @@
+"""Upstox API v2 client for OAuth login and Nifty option chain fetching."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Optional
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+
+import httpx
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.models import AppSetting
+from app.schemas import OptionRowIn
+
+IST = ZoneInfo("Asia/Kolkata")
+NIFTY_INSTRUMENT_KEY = "NSE_INDEX|Nifty 50"
+UPSTOX_AUTH_URL = "https://api.upstox.com/v2/login/authorization/dialog"
+UPSTOX_TOKEN_URL = "https://api.upstox.com/v2/login/authorization/token"
+UPSTOX_OPTION_CHAIN_URL = "https://api.upstox.com/v2/option/chain"
+UPSTOX_CONTRACTS_URL = "https://api.upstox.com/v2/option/contract"
+
+TOKEN_KEY = "upstox_access_token"
+TOKEN_DATE_KEY = "upstox_token_date"
+
+
+class UpstoxError(Exception):
+    """Structured error for Upstox API failures."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 502,
+        needs_relogin: bool = False,
+        rate_limited: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.needs_relogin = needs_relogin
+        self.rate_limited = rate_limited
+
+
+def is_upstox_configured() -> bool:
+    return bool(settings.upstox_api_key and settings.upstox_api_secret and settings.upstox_redirect_uri)
+
+
+def build_login_url() -> str:
+    if not settings.upstox_api_key or not settings.upstox_redirect_uri:
+        raise UpstoxError(
+            "UPSTOX_API_KEY and UPSTOX_REDIRECT_URI must be set in .env.",
+            status_code=400,
+        )
+    params = urlencode(
+        {
+            "response_type": "code",
+            "client_id": settings.upstox_api_key,
+            "redirect_uri": settings.upstox_redirect_uri,
+        }
+    )
+    return f"{UPSTOX_AUTH_URL}?{params}"
+
+
+def _today_ist_str() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+def _set_setting(db: Session, key: str, value: Optional[str]) -> None:
+    row = db.get(AppSetting, key)
+    now = datetime.now(IST)
+    if row is None:
+        db.add(AppSetting(key=key, value=value, updated_at=now))
+    else:
+        row.value = value
+        row.updated_at = now
+
+
+def save_access_token(db: Session, token: str) -> None:
+    _set_setting(db, TOKEN_KEY, token)
+    _set_setting(db, TOKEN_DATE_KEY, _today_ist_str())
+    db.commit()
+
+
+def clear_access_token(db: Session) -> None:
+    _set_setting(db, TOKEN_KEY, None)
+    _set_setting(db, TOKEN_DATE_KEY, None)
+    db.commit()
+
+
+def get_token_status(db: Session) -> dict[str, Any]:
+    token_row = db.get(AppSetting, TOKEN_KEY)
+    date_row = db.get(AppSetting, TOKEN_DATE_KEY)
+    token = token_row.value if token_row else None
+    token_date = date_row.value if date_row else None
+    today = _today_ist_str()
+    is_fresh_today = bool(token and token_date == today)
+    return {
+        "configured": is_upstox_configured(),
+        "connected": bool(token),
+        "token_date": token_date,
+        "needs_relogin": bool(token and not is_fresh_today) or not bool(token),
+        "token": token,
+    }
+
+
+def _handle_upstox_response(resp: httpx.Response) -> dict[str, Any]:
+    if resp.status_code == 401:
+        raise UpstoxError(
+            "Upstox daily access token expired or invalid. Please re-login.",
+            status_code=401,
+            needs_relogin=True,
+        )
+    if resp.status_code == 429:
+        raise UpstoxError(
+            "Upstox API rate limit reached. Showing last saved data.",
+            status_code=429,
+            rate_limited=True,
+        )
+    if resp.status_code >= 400:
+        detail = resp.text[:200]
+        raise UpstoxError(
+            f"Upstox API error ({resp.status_code}): {detail}",
+            status_code=502,
+        )
+    try:
+        return resp.json()
+    except Exception as exc:
+        raise UpstoxError(f"Invalid JSON from Upstox: {exc}", status_code=502) from exc
+
+
+async def exchange_code_for_token(
+    code: str, client: Optional[httpx.AsyncClient] = None
+) -> str:
+    if not is_upstox_configured():
+        raise UpstoxError("Upstox API credentials are missing in .env.", status_code=400)
+
+    payload = {
+        "code": code,
+        "client_id": settings.upstox_api_key,
+        "client_secret": settings.upstox_api_secret,
+        "redirect_uri": settings.upstox_redirect_uri,
+        "grant_type": "authorization_code",
+    }
+    headers = {"Accept": "application/json"}
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        resp = await http.post(UPSTOX_TOKEN_URL, data=payload, headers=headers)
+        data = _handle_upstox_response(resp)
+        token = data.get("access_token")
+        if not token:
+            raise UpstoxError("Upstox token response did not include access_token.")
+        return str(token)
+    except httpx.HTTPError as exc:
+        raise UpstoxError(f"Network error contacting Upstox: {exc}") from exc
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_nearest_expiry(
+    access_token: str, client: Optional[httpx.AsyncClient] = None
+) -> str:
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {access_token}",
+    }
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        resp = await http.get(
+            UPSTOX_CONTRACTS_URL,
+            params={"instrument_key": NIFTY_INSTRUMENT_KEY},
+            headers=headers,
+        )
+        data = _handle_upstox_response(resp)
+        expiries = sorted(
+            {str(item["expiry"]) for item in data.get("data", []) if item.get("expiry")}
+        )
+        if not expiries:
+            raise UpstoxError("No Nifty option expiries returned by Upstox.")
+        return expiries[0]
+    except httpx.HTTPError as exc:
+        raise UpstoxError(f"Network error fetching expiries: {exc}") from exc
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+def parse_upstox_option_chain(
+    payload: dict[str, Any], fallback_expiry: Optional[str] = None
+) -> tuple[list[OptionRowIn], Optional[float], Optional[str]]:
+    """Parse Upstox /v2/option/chain JSON into OptionRowIn items, spot, and expiry."""
+    items: list[OptionRowIn] = []
+    spot: Optional[float] = None
+    resolved_expiry = fallback_expiry
+
+    for entry in payload.get("data", []):
+        strike = entry.get("strike_price")
+        expiry = entry.get("expiry") or fallback_expiry
+        if strike is None or not expiry:
+            continue
+        resolved_expiry = str(expiry)
+
+        if spot is None and entry.get("underlying_spot_price") is not None:
+            spot = float(entry["underlying_spot_price"])
+
+        for leg_key, opt_type in (("call_options", "CE"), ("put_options", "PE")):
+            leg = entry.get(leg_key) or {}
+            market_data = leg.get("market_data") or {}
+            raw_ltp = market_data.get("ltp")
+            raw_oi = market_data.get("oi")
+            items.append(
+                OptionRowIn(
+                    expiry=str(expiry),
+                    strike=float(strike),
+                    option_type=opt_type,
+                    ltp=float(raw_ltp) if raw_ltp is not None else None,
+                    oi=int(float(raw_oi)) if raw_oi is not None else None,
+                    nifty_spot=spot,
+                )
+            )
+
+    return items, spot, resolved_expiry
+
+
+async def fetch_option_chain(
+    access_token: str,
+    expiry_date: Optional[str] = None,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[list[OptionRowIn], Optional[float], Optional[str]]:
+    """Fetch Nifty option chain from Upstox and return parsed OptionRowIn records."""
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        target_expiry = expiry_date or await fetch_nearest_expiry(access_token, client=http)
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {access_token}",
+        }
+        resp = await http.get(
+            UPSTOX_OPTION_CHAIN_URL,
+            params={
+                "instrument_key": NIFTY_INSTRUMENT_KEY,
+                "expiry_date": target_expiry,
+            },
+            headers=headers,
+        )
+        data = _handle_upstox_response(resp)
+        items, spot, resolved = parse_upstox_option_chain(data, fallback_expiry=target_expiry)
+        if not items:
+            raise UpstoxError(f"Upstox returned no option rows for expiry {target_expiry}.")
+        return items, spot, resolved
+    except httpx.HTTPError as exc:
+        raise UpstoxError(f"Network error fetching option chain: {exc}") from exc
+    finally:
+        if owns_client:
+            await http.aclose()
