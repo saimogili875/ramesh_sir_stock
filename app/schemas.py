@@ -44,6 +44,9 @@ class OptionRowComputed(BaseModel):
     profit: Optional[float]
     intrinsic: Optional[float]
     time_value: Optional[float]
+    be_pct: Optional[float] = None
+    margin: Optional[float] = None
+    classification: str = "NO DATA"
     moneyness: Optional[str] = None
     is_atm: bool = False
 
@@ -52,11 +55,15 @@ class OptionsResponse(BaseModel):
     market_open: bool
     market_label: str
     lot_size: int
+    be_min: float = 10.0
+    roi_min: float = 6.0
+    side: str = "BUY"
     nifty_spot: Optional[float]
     atm_strike: Optional[float]
     target_nifty: Optional[float]
     selected_expiry: Optional[str]
     expiries: list[str]
+    counts: dict[str, int] = Field(default_factory=dict)
     rows: list[OptionRowComputed]
 
 

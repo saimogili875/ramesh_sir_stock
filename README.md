@@ -49,19 +49,37 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    ```bash
    cp .env.example .env
    ```
-   Edit `.env` if you want to connect Upstox:
+   Edit `.env` if you want to customize thresholds or connect Upstox:
    - `LOT_SIZE=65` (default Nifty lot size, configurable)
+   - `BE_MIN_PCT=10` (minimum Break-Even distance % for `QUALIFIED`)
+   - `ROI_MIN_PCT=6` (minimum ROI % at Target Nifty for `QUALIFIED`)
    - `UPSTOX_API_KEY=...`
    - `UPSTOX_API_SECRET=...`
    - `UPSTOX_REDIRECT_URI=http://127.0.0.1:8000/auth/callback`
 
-   In your Upstox Developer App settings, set the Redirect URI to `http://127.0.0.1:8000/auth/callback`.
+   In your Upstox Developer App settings, set the Redirect URI to match `UPSTOX_REDIRECT_URI`.
 
 4. **Run the app locally**:
    ```bash
    uvicorn app.main:app --reload
    ```
    Open `http://127.0.0.1:8000` in your browser.
+
+## Classification Rules & Columns
+
+The option chain table displays:
+`Strike | CE/PE | LTP | BE | BE % | ROI % | Margin | Class`
+
+- **BE %**: `abs(BE - nifty_spot) / nifty_spot * 100`
+- **ROI %**: `(value_at_target - LTP) / LTP * 100` (requires **Target Nifty**)
+- **Margin**: `LTP * lot_size` for `BUY`; Upstox SPAN margin (when available) or `—` for `SELL`
+- **Class**:
+  - `QUALIFIED`: `BE % >= BE_MIN_PCT` (default `10`) **and** `ROI % >= ROI_MIN_PCT` (default `6`)
+  - `PARTIAL`: exactly one of the two conditions passes
+  - `REJECTED`: neither condition passes
+  - `NO DATA`: LTP, Nifty spot, or Target Nifty is missing
+
+Rows are sorted `QUALIFIED` first, then `PARTIAL`, `REJECTED`, and `NO DATA`, and can be filtered with the `All | Qualified | Partial | Rejected` chips, `CE/PE` toggle, and `BUY/SELL` toggle.
 
 ## Using the Dashboard
 

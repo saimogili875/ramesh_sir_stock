@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 from typing import Any, Optional
 from urllib.parse import urlencode
@@ -20,6 +21,10 @@ UPSTOX_AUTH_URL = "https://api.upstox.com/v2/login/authorization/dialog"
 UPSTOX_TOKEN_URL = "https://api.upstox.com/v2/login/authorization/token"
 UPSTOX_OPTION_CHAIN_URL = "https://api.upstox.com/v2/option/chain"
 UPSTOX_CONTRACTS_URL = "https://api.upstox.com/v2/option/contract"
+UPSTOX_MARGIN_URL = "https://api.upstox.com/v2/charges/margin"
+
+_MARGIN_CACHE_TTL = 60.0
+_MARGIN_CACHE: dict[tuple[str, int], tuple[float, Optional[float]]] = {}
 
 TOKEN_KEY = "upstox_access_token"
 TOKEN_DATE_KEY = "upstox_token_date"
@@ -255,6 +260,54 @@ async def fetch_option_chain(
         return items, spot, resolved
     except httpx.HTTPError as exc:
         raise UpstoxError(f"Network error fetching option chain: {exc}") from exc
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_sell_margin(
+    access_token: str,
+    instrument_key: str,
+    quantity: int,
+    client: Optional[httpx.AsyncClient] = None,
+) -> Optional[float]:
+    """Fetch SELL margin from Upstox margin API with 60s cache; returns None on failure."""
+    cache_key = (instrument_key, quantity)
+    now = time.monotonic()
+    cached = _MARGIN_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _MARGIN_CACHE_TTL:
+        return cached[1]
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=8.0)
+    try:
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {access_token}",
+        }
+        payload = {
+            "instruments": [
+                {
+                    "instrument_key": instrument_key,
+                    "quantity": quantity,
+                    "transaction_type": "SELL",
+                    "product": "D",
+                }
+            ]
+        }
+        resp = await http.post(UPSTOX_MARGIN_URL, json=payload, headers=headers)
+        if resp.status_code >= 400:
+            _MARGIN_CACHE[cache_key] = (now, None)
+            return None
+        data = resp.json().get("data") or {}
+        margin = data.get("final_margin") or data.get("required_margin")
+        result = round(float(margin), 2) if margin is not None else None
+        _MARGIN_CACHE[cache_key] = (now, result)
+        return result
+    except Exception:
+        _MARGIN_CACHE[cache_key] = (now, None)
+        return None
     finally:
         if owns_client:
             await http.aclose()

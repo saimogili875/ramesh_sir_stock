@@ -17,14 +17,42 @@
     </label>
 
     <label class="field">
-      <span>Target Nifty</span>
-      <input id="target-input" type="number" step="0.05" placeholder="e.g. 26100" />
+      <span>Target Nifty *</span>
+      <input id="target-input" type="number" step="0.05" placeholder="e.g. 26100" required />
+      <span id="target-hint" class="hint-text">Enter target Nifty to compute ROI</span>
+    </label>
+
+    <label class="field">
+      <span>BE Min %</span>
+      <input id="be-min-input" type="number" step="0.5" min="0" value="{{ default_be_min }}" />
+    </label>
+
+    <label class="field">
+      <span>ROI Min %</span>
+      <input id="roi-min-input" type="number" step="0.5" value="{{ default_roi_min }}" />
     </label>
 
     <label class="field">
       <span>Lot Size</span>
       <input id="lot-input" type="number" min="1" step="1" value="{{ default_lot_size }}" />
     </label>
+
+    <div class="field">
+      <span>Option Type</span>
+      <div class="toggle-group" id="type-toggle">
+        <button type="button" class="toggle-btn active" data-type="ALL">All</button>
+        <button type="button" class="toggle-btn" data-type="CE">CE</button>
+        <button type="button" class="toggle-btn" data-type="PE">PE</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <span>Side</span>
+      <div class="toggle-group" id="side-toggle">
+        <button type="button" class="toggle-btn active" data-side="BUY">BUY</button>
+        <button type="button" class="toggle-btn" data-side="SELL">SELL</button>
+      </div>
+    </div>
 
     <div class="controls-actions">
       <button id="apply-btn" class="btn btn-primary" type="button">Apply</button>
@@ -108,24 +136,34 @@
 </section>
 
 <section class="panel">
+  <div class="table-toolbar">
+    <div class="chip-row" id="class-chips">
+      <button type="button" class="chip active" data-class="ALL">All</button>
+      <button type="button" class="chip chip-qualified" data-class="QUALIFIED">Qualified</button>
+      <button type="button" class="chip chip-partial" data-class="PARTIAL">Partial</button>
+      <button type="button" class="chip chip-rejected" data-class="REJECTED">Rejected</button>
+    </div>
+    <div id="classification-summary" class="summary-bar">
+      0 Qualified / 0 Partial / 0 Rejected
+    </div>
+  </div>
   <div class="table-wrap">
     <table class="option-table">
       <thead>
         <tr>
           <th>Strike</th>
-          <th>CE / PE</th>
-          <th>Zone</th>
+          <th>CE/PE</th>
           <th class="num">LTP</th>
-          <th class="num">OI</th>
-          <th class="num">Break-Even</th>
+          <th class="num">BE</th>
+          <th class="num">BE %</th>
           <th class="num">ROI %</th>
-          <th class="num">Cost (₹)</th>
-          <th class="num">Profit at Target (₹)</th>
+          <th class="num">Margin</th>
+          <th>Class</th>
         </tr>
       </thead>
       <tbody id="options-tbody">
         <tr>
-          <td colspan="9" class="empty-cell">Loading option data…</td>
+          <td colspan="8" class="empty-cell">Loading option data…</td>
         </tr>
       </tbody>
     </table>

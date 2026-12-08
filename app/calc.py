@@ -152,3 +152,48 @@ def payoff_curve(
         "break_even": break_even(opt, strike, entry_price),
         "points": points,
     }
+
+
+def break_even_pct(be: Optional[float], spot: Optional[float]) -> Optional[float]:
+    """Return percentage distance from Nifty spot to break-even; None if missing."""
+    if be is None or spot is None or spot <= 0:
+        return None
+    return round(abs(be - spot) / spot * 100.0, 2)
+
+
+def classify_option(
+    be_pct: Optional[float],
+    roi_pct: Optional[float],
+    be_min: float = 10.0,
+    roi_min: float = 6.0,
+) -> str:
+    """Classify an option contract as QUALIFIED, PARTIAL, REJECTED, or NO DATA."""
+    if be_pct is None or roi_pct is None:
+        return "NO DATA"
+    be_ok = be_pct >= be_min
+    roi_ok = roi_pct >= roi_min
+    if be_ok and roi_ok:
+        return "QUALIFIED"
+    if be_ok or roi_ok:
+        return "PARTIAL"
+    return "REJECTED"
+
+
+def margin_required(
+    side: str,
+    ltp: Optional[float],
+    lot_size: int = DEFAULT_LOT_SIZE,
+    span_margin: Optional[float] = None,
+) -> Optional[float]:
+    """Return margin required for one lot: premium paid for BUY, span_margin for SELL."""
+    norm_side = side.strip().upper()
+    if norm_side not in ("BUY", "SELL"):
+        raise ValueError(f"Invalid side {side!r}; expected 'BUY' or 'SELL'.")
+    if lot_size <= 0:
+        raise ValueError("lot_size must be positive.")
+
+    if norm_side == "BUY":
+        if ltp is None:
+            return None
+        return round(ltp * lot_size, 2)
+    return round(span_margin, 2) if span_margin is not None else None

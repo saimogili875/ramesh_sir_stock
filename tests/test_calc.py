@@ -5,9 +5,12 @@ import pytest
 from app.calc import (
     DEFAULT_LOT_SIZE,
     break_even,
+    break_even_pct,
     buyer_cost,
+    classify_option,
     compute_option_metrics,
     intrinsic_value,
+    margin_required,
     payoff_curve,
     profit_at_target,
     roi_percent,
@@ -112,4 +115,39 @@ def test_payoff_curve_buy_ce_and_sell_pe():
     assert pts_sell[26000.0] == 4439.50
     # At 25600, PE value = 200 -> seller loses (200 - 68.30) * 65
     assert pts_sell[25600.0] == pytest.approx((68.30 - 200) * 65, abs=0.01)
+
+
+def test_break_even_pct():
+    # abs(25927 - 25800) / 25800 * 100 = 0.4922... -> 0.49
+    assert break_even_pct(25927.0, 25800.0) == 0.49
+    assert break_even_pct(None, 25800.0) is None
+    assert break_even_pct(25927.0, None) is None
+    assert break_even_pct(25927.0, 0.0) is None
+
+
+def test_classify_option_all_classes_and_boundaries():
+    # Exact boundary values (be_min=10, roi_min=6) -> QUALIFIED
+    assert classify_option(10.0, 6.0, be_min=10.0, roi_min=6.0) == "QUALIFIED"
+    assert classify_option(12.5, 15.0, be_min=10.0, roi_min=6.0) == "QUALIFIED"
+
+    # Exactly one passes -> PARTIAL
+    assert classify_option(10.0, 5.99, be_min=10.0, roi_min=6.0) == "PARTIAL"
+    assert classify_option(9.99, 6.0, be_min=10.0, roi_min=6.0) == "PARTIAL"
+
+    # Neither passes -> REJECTED
+    assert classify_option(9.99, 5.99, be_min=10.0, roi_min=6.0) == "REJECTED"
+
+    # Missing values -> NO DATA
+    assert classify_option(None, 10.0) == "NO DATA"
+    assert classify_option(12.0, None) == "NO DATA"
+    assert classify_option(None, None) == "NO DATA"
+
+
+def test_margin_required_buy_and_sell():
+    assert margin_required("BUY", 127.0, lot_size=65) == 8255.0
+    assert margin_required("BUY", None, lot_size=65) is None
+    assert margin_required("SELL", 127.0, lot_size=65, span_margin=145000.0) == 145000.0
+    assert margin_required("SELL", 127.0, lot_size=65, span_margin=None) is None
+    with pytest.raises(ValueError):
+        margin_required("HOLD", 127.0)
 

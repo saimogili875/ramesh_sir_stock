@@ -391,3 +391,106 @@ textarea {
   gap: 0.35rem;
 }
 
+.hint-text {
+  font-size: 0.74rem;
+  color: var(--atm-text);
+}
+
+.toggle-group {
+  display: inline-flex;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.toggle-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 0.42rem 0.65rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toggle-btn.active {
+  background: var(--primary);
+  color: #fff;
+}
+
+.table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.chip {
+  border: 1px solid var(--panel-border);
+  background: var(--bg);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 0.3rem 0.75rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chip.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+
+.summary-bar {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.option-table tr.cls-qualified {
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.option-table tr.cls-partial {
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.option-table tr.cls-rejected {
+  background: rgba(148, 163, 184, 0.05);
+  color: var(--muted);
+}
+
+.option-table tr.cls-nodata {
+  outline: 1px dashed #64748b;
+}
+
+.badge-qualified {
+  background: rgba(16, 185, 129, 0.22);
+  color: #4ade80;
+}
+
+.badge-partial {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+}
+
+.badge-rejected {
+  background: rgba(148, 163, 184, 0.15);
+  color: #94a3b8;
+}
+
+.badge-nodata {
+  border: 1px dashed #64748b;
+  color: #94a3b8;
+}
+

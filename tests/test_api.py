@@ -86,7 +86,7 @@ def test_manual_entry_and_computed_options(client: TestClient):
     assert body["expiries"] == ["2026-12-10"]
     assert len(body["rows"]) == 3
 
-    ce_25800 = body["rows"][0]
+    ce_25800 = next(r for r in body["rows"] if r["strike"] == 25800 and r["option_type"] == "CE")
     assert ce_25800["option_type"] == "CE"
     assert ce_25800["break_even"] == 25927.0
     assert ce_25800["cost"] == 8255.0
@@ -94,11 +94,11 @@ def test_manual_entry_and_computed_options(client: TestClient):
     assert ce_25800["is_atm"] is True
     assert ce_25800["moneyness"] == "ATM"
 
-    pe_25800 = body["rows"][1]
+    pe_25800 = next(r for r in body["rows"] if r["strike"] == 25800 and r["option_type"] == "PE")
     assert pe_25800["break_even"] == 25731.70
     assert pe_25800["cost"] == 4439.50
 
-    ce_25900 = body["rows"][2]
+    ce_25900 = next(r for r in body["rows"] if r["strike"] == 25900 and r["option_type"] == "CE")
     assert ce_25900["is_atm"] is False
     assert ce_25900["moneyness"] == "OTM"
 
@@ -233,5 +233,62 @@ def test_trades_page_and_payoff_endpoint(client: TestClient):
     assert len(body["points"]) == 7
     assert body["points"][-1]["nifty"] == 26100.0
     assert body["points"][-1]["profit"] == pytest.approx((300 - 127) * 65, abs=0.01)
+
+
+def test_options_classification_filters_and_missing_data(client: TestClient):
+    # Spot = 25800, Target = 29000
+    # 1) 28500 CE @ 100 -> BE = 28600, BE% = 10.85% (>=10), ROI = (500-100)/100*100 = 400% (>=6) -> QUALIFIED
+    # 2) 25800 CE @ 127 -> BE = 25927, BE% = 0.49% (<10), ROI = 2419.69% (>=6) -> PARTIAL
+    # 3) 25800 PE @ 68.30 -> BE = 25731.7, BE% = 0.26% (<10), ROI = -100% (<6) -> REJECTED
+    # 4) 26000 PE @ None -> NO DATA
+    client.post(
+        "/api/options/manual",
+        json=[
+            {"expiry": "2026-12-10", "strike": 25800, "option_type": "PE", "ltp": 68.30, "nifty_spot": 25800},
+            {"expiry": "2026-12-10", "strike": 26000, "option_type": "PE", "ltp": None, "nifty_spot": 25800},
+            {"expiry": "2026-12-10", "strike": 25800, "option_type": "CE", "ltp": 127.0, "nifty_spot": 25800},
+            {"expiry": "2026-12-10", "strike": 28500, "option_type": "CE", "ltp": 100.0, "nifty_spot": 25800},
+        ],
+    )
+
+    resp = client.get(
+        "/api/options",
+        params={"expiry": "2026-12-10", "target_nifty": 29000, "be_min": 10, "roi_min": 6, "side": "BUY"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    classes = [r["classification"] for r in data["rows"]]
+    assert classes == ["QUALIFIED", "PARTIAL", "REJECTED", "NO DATA"]
+    assert data["counts"] == {"QUALIFIED": 1, "PARTIAL": 1, "REJECTED": 1, "NO DATA": 1}
+
+    qual_row = data["rows"][0]
+    assert qual_row["be_pct"] == pytest.approx(10.85, abs=0.05)
+    assert qual_row["margin"] == 6500.0
+
+    # Filter param works
+    filtered = client.get(
+        "/api/options",
+        params={"expiry": "2026-12-10", "target_nifty": 29000, "classification": "QUALIFIED"},
+    ).json()
+    assert len(filtered["rows"]) == 1
+    assert filtered["rows"][0]["strike"] == 28500.0
+
+    # SELL side without span_margin returns None
+    sell_data = client.get(
+        "/api/options",
+        params={"expiry": "2026-12-10", "target_nifty": 29000, "side": "SELL"},
+    ).json()
+    assert sell_data["rows"][0]["margin"] is None
+
+    # Missing target_nifty -> NO DATA without crashing
+    no_target = client.get("/api/options", params={"expiry": "2026-12-10"}).json()
+    assert all(r["classification"] == "NO DATA" for r in no_target["rows"])
+
+
+def test_nse_holiday_is_market_closed():
+    ist = ZoneInfo("Asia/Kolkata")
+    # 2026-01-26 is Monday, Republic Day (NSE holiday) at 11:00 AM IST -> closed
+    assert is_market_open(datetime(2026, 1, 26, 11, 0, tzinfo=ist)) is False
+
 
 

@@ -2,6 +2,9 @@
   const expirySelect = document.getElementById("expiry-select");
   const spotInput = document.getElementById("spot-input");
   const targetInput = document.getElementById("target-input");
+  const targetHint = document.getElementById("target-hint");
+  const beMinInput = document.getElementById("be-min-input");
+  const roiMinInput = document.getElementById("roi-min-input");
   const lotInput = document.getElementById("lot-input");
   const applyBtn = document.getElementById("apply-btn");
   const toggleEntryBtn = document.getElementById("toggle-entry-btn");
@@ -17,9 +20,11 @@
   const metaClosedNote = document.getElementById("meta-closed-note");
   const syncUpstoxBtn = document.getElementById("sync-upstox-btn");
   const upstoxLoginBtn = document.getElementById("upstox-login-btn");
+  const classSummary = document.getElementById("classification-summary");
 
-  let ws = null;
-  let wsReconnectTimer = null;
+  const typeButtons = document.querySelectorAll("#type-toggle .toggle-btn");
+  const sideButtons = document.querySelectorAll("#side-toggle .toggle-btn");
+  const classChips = document.querySelectorAll("#class-chips .chip");
 
   const manualForm = document.getElementById("manual-form");
   const csvForm = document.getElementById("csv-form");
@@ -27,6 +32,12 @@
   const csvTextarea = document.getElementById("csv-textarea");
   const loadSampleBtn = document.getElementById("load-sample-btn");
   const clearDataBtn = document.getElementById("clear-data-btn");
+
+  let selectedType = "ALL";
+  let selectedSide = "BUY";
+  let selectedClass = "ALL";
+  let ws = null;
+  let wsReconnectTimer = null;
 
   function showAlert(message, kind = "error") {
     alertBanner.textContent = message;
@@ -36,6 +47,11 @@
   function clearAlert() {
     alertBanner.textContent = "";
     alertBanner.className = "alert hidden";
+  }
+
+  function updateTargetHint() {
+    const hasTarget = Boolean(targetInput.value && targetInput.value.trim() !== "");
+    targetHint.classList.toggle("hidden", hasTarget);
   }
 
   function fmtNum(val, decimals = 2) {
@@ -57,6 +73,10 @@
     if (spotInput.value) params.set("nifty_spot", spotInput.value);
     if (targetInput.value) params.set("target_nifty", targetInput.value);
     if (lotInput.value) params.set("lot_size", lotInput.value);
+    if (beMinInput.value !== "") params.set("be_min", beMinInput.value);
+    if (roiMinInput.value !== "") params.set("roi_min", roiMinInput.value);
+    params.set("side", selectedSide);
+    if (selectedClass !== "ALL") params.set("classification", selectedClass);
     return params.toString();
   }
 
@@ -78,27 +98,44 @@
     }
   }
 
+  function classificationMeta(cls) {
+    switch (cls) {
+      case "QUALIFIED":
+        return { rowClass: "cls-qualified", badgeClass: "badge-qualified" };
+      case "PARTIAL":
+        return { rowClass: "cls-partial", badgeClass: "badge-partial" };
+      case "REJECTED":
+        return { rowClass: "cls-rejected", badgeClass: "badge-rejected" };
+      default:
+        return { rowClass: "cls-nodata", badgeClass: "badge-nodata" };
+    }
+  }
+
   function renderTable(rows) {
     tbody.innerHTML = "";
-    if (!rows || rows.length === 0) {
+    const filtered =
+      selectedType === "ALL"
+        ? rows || []
+        : (rows || []).filter((r) => r.option_type === selectedType);
+
+    if (filtered.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 9;
+      td.colSpan = 8;
       td.className = "empty-cell";
-      td.textContent = "No option data saved yet. Click '+ Manual / CSV' to add rows or load sample data.";
+      td.textContent =
+        "No matching option rows. Click '+ Manual / CSV' to add rows or adjust filters.";
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
     }
 
-    for (const row of rows) {
+    for (const row of filtered) {
       const tr = document.createElement("tr");
+      const { rowClass, badgeClass } = classificationMeta(row.classification);
+      tr.classList.add(rowClass);
       if (row.is_atm) {
         tr.classList.add("row-atm");
-      } else if (row.moneyness === "ITM") {
-        tr.classList.add("row-itm");
-      } else if (row.moneyness === "OTM") {
-        tr.classList.add("row-otm");
       }
 
       const zoneClass =
@@ -115,23 +152,18 @@
           ? "pos"
           : "neg";
 
-      const profitClass =
-        row.profit === null || row.profit === undefined
-          ? ""
-          : row.profit >= 0
-          ? "pos"
-          : "neg";
-
       tr.innerHTML = `
-        <td><strong>${fmtInt(row.strike)}</strong></td>
+        <td>
+          <strong>${fmtInt(row.strike)}</strong>
+          ${row.moneyness ? `<span class="badge ${zoneClass}">${row.moneyness}</span>` : ""}
+        </td>
         <td>${row.option_type}</td>
-        <td><span class="badge ${zoneClass}">${row.moneyness ?? "—"}</span></td>
         <td class="num">${fmtNum(row.ltp, 2)}</td>
-        <td class="num">${fmtInt(row.oi)}</td>
         <td class="num">${fmtNum(row.break_even, 2)}</td>
+        <td class="num">${row.be_pct !== null && row.be_pct !== undefined ? fmtNum(row.be_pct, 2) + "%" : "—"}</td>
         <td class="num ${roiClass}">${row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 1) + "%" : "—"}</td>
-        <td class="num">${fmtNum(row.cost, 2)}</td>
-        <td class="num ${profitClass}">${fmtNum(row.profit, 2)}</td>
+        <td class="num">${row.margin !== null && row.margin !== undefined ? "₹" + fmtNum(row.margin, 2) : "—"}</td>
+        <td><span class="badge ${badgeClass}">${row.classification}</span></td>
       `;
       tbody.appendChild(tr);
     }
@@ -147,9 +179,10 @@
     if (!spotInput.value && data.nifty_spot !== null) {
       spotInput.value = data.nifty_spot;
     }
-    if (!targetInput.value && data.target_nifty !== null) {
-      targetInput.value = data.target_nifty;
-    }
+    updateTargetHint();
+
+    const counts = data.counts || {};
+    classSummary.textContent = `${counts.QUALIFIED || 0} Qualified / ${counts.PARTIAL || 0} Partial / ${counts.REJECTED || 0} Rejected`;
 
     metaSpot.textContent = data.nifty_spot !== null ? fmtNum(data.nifty_spot, 2) : "—";
     metaAtm.textContent = data.atm_strike !== null ? fmtInt(data.atm_strike) : "—";
@@ -173,6 +206,7 @@
 
   async function loadOptions() {
     clearAlert();
+    updateTargetHint();
     try {
       const qs = buildQuery();
       const resp = await fetch(`/api/options${qs ? "?" + qs : ""}`);
@@ -247,13 +281,40 @@
     }
   }
 
-  applyBtn.addEventListener("click", async () => {
+  async function applyAndReconnect() {
     await loadOptions();
     connectWebSocket();
+  }
+
+  applyBtn.addEventListener("click", applyAndReconnect);
+  expirySelect.addEventListener("change", applyAndReconnect);
+  targetInput.addEventListener("input", updateTargetHint);
+
+  typeButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      typeButtons.forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      selectedType = btn.dataset.type;
+      loadOptions();
+    });
   });
-  expirySelect.addEventListener("change", async () => {
-    await loadOptions();
-    connectWebSocket();
+
+  sideButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      sideButtons.forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      selectedSide = btn.dataset.side;
+      applyAndReconnect();
+    });
+  });
+
+  classChips.forEach((chip) => {
+    chip.addEventListener("click", () => {
+      classChips.forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      selectedClass = chip.dataset.class;
+      applyAndReconnect();
+    });
   });
 
   syncUpstoxBtn.addEventListener("click", async () => {
@@ -358,8 +419,9 @@
       if (!resp.ok) throw new Error("Failed to load sample data.");
       spotInput.value = "25810";
       targetInput.value = "26100";
+      updateTargetHint();
       showAlert("Sample Nifty option chain loaded.", "info");
-      await loadOptions();
+      await applyAndReconnect();
     } catch (err) {
       showAlert(err.message);
     }
@@ -384,6 +446,7 @@
     showAlert(`Upstox login failed: ${urlParams.get("auth_error")}`);
   }
 
+  updateTargetHint();
   refreshAuthStatus();
   loadOptions().then(connectWebSocket);
 })();

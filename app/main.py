@@ -29,7 +29,13 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.calc import compute_option_metrics, payoff_curve
+from app.calc import (
+    break_even_pct,
+    classify_option,
+    compute_option_metrics,
+    margin_required,
+    payoff_curve,
+)
 from app.config import settings
 from app.database import get_db, init_db
 from app.market_hours import is_market_open, market_status_label
@@ -147,6 +153,8 @@ def dashboard_page(request: Request):
         {
             "active_page": "dashboard",
             "default_lot_size": settings.lot_size,
+            "default_be_min": settings.be_min_pct,
+            "default_roi_min": settings.roi_min_pct,
             "market_open": is_market_open(),
             "market_label": market_status_label(),
         },
@@ -191,13 +199,29 @@ def health():
     }
 
 
+_CLASSIFICATION_RANK = {
+    "QUALIFIED": 0,
+    "PARTIAL": 1,
+    "REJECTED": 2,
+    "NO DATA": 3,
+}
+
+
 def _build_options_response(
     db: Session,
     expiry: Optional[str] = None,
     target_nifty: Optional[float] = None,
     nifty_spot: Optional[float] = None,
     lot_size: int = settings.lot_size,
+    be_min: float = settings.be_min_pct,
+    roi_min: float = settings.roi_min_pct,
+    classification: Optional[str] = None,
+    side: str = "BUY",
 ) -> OptionsResponse:
+    norm_side = side.strip().upper()
+    if norm_side not in ("BUY", "SELL"):
+        raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'.")
+
     expiries = list(
         db.execute(select(OptionRow.expiry).distinct().order_by(OptionRow.expiry)).scalars()
     )
@@ -220,10 +244,12 @@ def _build_options_response(
                 effective_spot = r.nifty_spot
                 break
 
-    effective_target = target_nifty if target_nifty is not None else effective_spot
+    effective_target = target_nifty
     atm_strike = _determine_atm_strike([r.strike for r in rows_db], effective_spot)
 
+    counts = {"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0}
     computed_rows: list[OptionRowComputed] = []
+
     for r in rows_db:
         metrics = compute_option_metrics(
             option_type=r.option_type,
@@ -233,6 +259,11 @@ def _build_options_response(
             target_nifty=effective_target,
             lot_size=lot_size,
         )
+        b_pct = break_even_pct(metrics["break_even"], effective_spot)
+        cls = classify_option(b_pct, metrics["roi_pct"], be_min=be_min, roi_min=roi_min)
+        margin = margin_required(norm_side, r.ltp, lot_size=lot_size)
+        counts[cls] = counts.get(cls, 0) + 1
+
         computed_rows.append(
             OptionRowComputed(
                 id=r.id,
@@ -251,20 +282,36 @@ def _build_options_response(
                 profit=metrics["profit"],
                 intrinsic=metrics["intrinsic"],
                 time_value=metrics["time_value"],
+                be_pct=b_pct,
+                margin=margin,
+                classification=cls,
                 moneyness=_moneyness(r.option_type, r.strike, atm_strike),
                 is_atm=(atm_strike is not None and r.strike == atm_strike),
             )
         )
 
+    computed_rows.sort(
+        key=lambda row: (_CLASSIFICATION_RANK.get(row.classification, 3), row.strike, row.option_type)
+    )
+
+    if classification:
+        norm_cls = classification.strip().upper()
+        if norm_cls != "ALL":
+            computed_rows = [row for row in computed_rows if row.classification == norm_cls]
+
     return OptionsResponse(
         market_open=is_market_open(),
         market_label=market_status_label(),
         lot_size=lot_size,
+        be_min=be_min,
+        roi_min=roi_min,
+        side=norm_side,
         nifty_spot=effective_spot,
         atm_strike=atm_strike,
         target_nifty=effective_target,
         selected_expiry=selected_expiry,
         expiries=expiries,
+        counts=counts,
         rows=computed_rows,
     )
 
@@ -275,6 +322,10 @@ def get_options(
     target_nifty: Optional[float] = Query(default=None, gt=0),
     nifty_spot: Optional[float] = Query(default=None, gt=0),
     lot_size: int = Query(default=settings.lot_size, gt=0),
+    be_min: float = Query(default=settings.be_min_pct, ge=0),
+    roi_min: float = Query(default=settings.roi_min_pct),
+    classification: Optional[str] = Query(default=None),
+    side: str = Query(default="BUY"),
     db: Session = Depends(get_db),
 ):
     return _build_options_response(
@@ -283,6 +334,10 @@ def get_options(
         target_nifty=target_nifty,
         nifty_spot=nifty_spot,
         lot_size=lot_size,
+        be_min=be_min,
+        roi_min=roi_min,
+        classification=classification,
+        side=side,
     )
 
 
@@ -586,6 +641,10 @@ async def ws_options(
     target_nifty: Optional[float] = Query(default=None),
     nifty_spot: Optional[float] = Query(default=None),
     lot_size: int = Query(default=settings.lot_size),
+    be_min: float = Query(default=settings.be_min_pct),
+    roi_min: float = Query(default=settings.roi_min_pct),
+    classification: Optional[str] = Query(default=None),
+    side: str = Query(default="BUY"),
     interval: int = Query(default=5, ge=2, le=60),
     db: Session = Depends(get_db),
 ):
@@ -594,6 +653,10 @@ async def ws_options(
     current_target = target_nifty
     current_spot = nifty_spot
     current_lot = lot_size if lot_size > 0 else settings.lot_size
+    current_be_min = be_min
+    current_roi_min = roi_min
+    current_cls = classification
+    current_side = side if side.strip().upper() in ("BUY", "SELL") else "BUY"
 
     try:
         while True:
@@ -622,6 +685,10 @@ async def ws_options(
                 target_nifty=current_target,
                 nifty_spot=current_spot,
                 lot_size=current_lot,
+                be_min=current_be_min,
+                roi_min=current_roi_min,
+                classification=current_cls,
+                side=current_side,
             ).model_dump(mode="json")
             payload["warning"] = warning
             payload["needs_relogin"] = needs_relogin
