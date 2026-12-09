@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% block title %}Stock Options Screener — Nifty Options Dashboard{% endblock %}
+
+{% block content %}
+<section class="panel controls-panel">
+  <div class="controls-grid">
+    <label class="field">
+      <span>Stock</span>
+      <select id="stock-select">
+        <option value="ALL">All Stocks</option>
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Spot Price Override</span>
+      <input id="stock-spot-input" type="number" step="0.05" placeholder="Use saved spot" />
+    </label>
+
+    <label class="field">
+      <span>Target Price *</span>
+      <input id="stock-target-input" type="number" step="0.05" placeholder="e.g. 1600" required />
+      <span id="stock-target-hint" class="hint-text">Enter target price to compute ROI</span>
+    </label>
+
+    <label class="field">
+      <span>BE Min %</span>
+      <input id="stock-be-min" type="number" step="0.5" min="0" value="{{ default_be_min }}" />
+    </label>
+
+    <label class="field">
+      <span>ROI Min %</span>
+      <input id="stock-roi-min" type="number" step="0.5" value="{{ default_roi_min }}" />
+    </label>
+
+    <div class="field">
+      <span>CE / PE</span>
+      <div class="toggle-group" id="stock-type-toggle">
+        <button type="button" class="toggle-btn active" data-type="ALL">All</button>
+        <button type="button" class="toggle-btn" data-type="CE">CE</button>
+        <button type="button" class="toggle-btn" data-type="PE">PE</button>
+      </div>
+    </div>
+
+    <div class="field">
+      <span>Side</span>
+      <div class="toggle-group" id="stock-side-toggle">
+        <button type="button" class="toggle-btn active" data-side="BUY">BUY</button>
+        <button type="button" class="toggle-btn" data-side="SELL">SELL</button>
+      </div>
+    </div>
+
+    <div class="controls-actions">
+      <button id="stock-apply-btn" class="btn btn-primary" type="button">Apply</button>
+      <button id="stock-toggle-entry-btn" class="btn btn-secondary" type="button">+ Manual / CSV</button>
+    </div>
+  </div>
+
+  <div class="meta-strip">
+    <span>Feed: <strong id="stock-meta-feed">Connecting…</strong></span>
+    <span>Last Updated: <strong id="stock-meta-updated">—</strong></span>
+    <span id="stock-closed-note" class="muted hidden">Showing last saved data (Market Closed)</span>
+  </div>
+</section>
+
+<section id="stock-entry-panel" class="panel hidden">
+  <div class="panel-header">
+    <h2>Stock Option Manual &amp; CSV Entry</h2>
+    <div class="panel-actions">
+      <button id="stock-sample-btn" class="btn btn-secondary btn-sm" type="button">Load Sample Stocks</button>
+      <button id="stock-clear-btn" class="btn btn-danger btn-sm" type="button">Clear All</button>
+    </div>
+  </div>
+
+  <div class="entry-grid">
+    <form id="stock-manual-form" class="entry-card">
+      <h3>Add / Update Stock Contract</h3>
+      <div class="form-grid">
+        <label class="field">
+          <span>Stock</span>
+          <input name="symbol" type="text" value="RELIANCE" required />
+        </label>
+        <label class="field">
+          <span>Expiry</span>
+          <input name="expiry" type="text" value="2026-12-31" required />
+        </label>
+        <label class="field">
+          <span>SP (Strike)</span>
+          <input name="strike" type="number" step="5" value="1400" required />
+        </label>
+        <label class="field">
+          <span>CE / PE</span>
+          <select name="option_type">
+            <option value="CE">CE</option>
+            <option value="PE">PE</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>LTP</span>
+          <input name="ltp" type="number" step="0.05" placeholder="45" />
+        </label>
+        <label class="field">
+          <span>Spot Price</span>
+          <input name="spot_price" type="number" step="0.05" placeholder="1280" />
+        </label>
+        <label class="field">
+          <span>Lot Size</span>
+          <input name="lot_size" type="number" min="1" value="500" />
+        </label>
+      </div>
+      <button class="btn btn-primary" type="submit">Save Stock Row</button>
+    </form>
+
+    <form id="stock-csv-form" class="entry-card">
+      <h3>Import Stock CSV</h3>
+      <p class="muted small-text">
+        Columns: <code>symbol,expiry,strike,option_type,ltp,spot_price,lot_size</code>
+      </p>
+      <textarea
+        id="stock-csv-textarea"
+        name="csv_text"
+        rows="5"
+        placeholder="symbol,expiry,strike,option_type,ltp,spot_price,lot_size&#10;RELIANCE,2026-12-31,1400,CE,45,1280,500"
+      ></textarea>
+      <div class="csv-upload-row">
+        <input id="stock-csv-file" type="file" accept=".csv,text/csv" />
+        <button class="btn btn-primary" type="submit">Import CSV</button>
+      </div>
+    </form>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="table-toolbar">
+    <div class="chip-row" id="stock-class-chips">
+      <button type="button" class="chip active" data-class="ALL">All</button>
+      <button type="button" class="chip" data-class="QUALIFIED">Qualified</button>
+      <button type="button" class="chip" data-class="PARTIAL">Partial</button>
+      <button type="button" class="chip" data-class="REJECTED">Rejected</button>
+    </div>
+    <div id="stock-class-summary" class="summary-bar">
+      0 Qualified / 0 Partial / 0 Rejected
+    </div>
+  </div>
+  <div class="table-wrap">
+    <table class="option-table">
+      <thead>
+        <tr>
+          <th>Stock</th>
+          <th class="num">SP</th>
+          <th>CE/PE</th>
+          <th class="num">LTP</th>
+          <th class="num">BE</th>
+          <th class="num">BE %</th>
+          <th class="num">ROI %</th>
+          <th class="num">Margin</th>
+          <th>Class</th>
+        </tr>
+      </thead>
+      <tbody id="stock-tbody">
+        <tr>
+          <td colspan="9" class="empty-cell">Loading stock option data…</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/stocks.js"></script>
+{% endblock %}

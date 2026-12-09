@@ -39,11 +39,14 @@ from app.calc import (
 from app.config import settings
 from app.database import get_db, init_db
 from app.market_hours import is_market_open, market_status_label
-from app.models import OptionRow, Trade
+from app.models import OptionRow, StockOptionRow, Trade
 from app.schemas import (
     OptionRowComputed,
     OptionRowIn,
     OptionsResponse,
+    StockOptionRowComputed,
+    StockOptionRowIn,
+    StockOptionsResponse,
     TradeCloseIn,
     TradeIn,
     TradeOut,
@@ -184,6 +187,22 @@ async def trades_page(
         {
             "active_page": "trades",
             "default_lot_size": settings.lot_size,
+            "market_open": is_market_open(),
+            "market_label": market_status_label(),
+        },
+    )
+
+
+@app.get("/stocks", response_class=HTMLResponse)
+def stocks_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "stocks.html",
+        {
+            "active_page": "stocks",
+            "default_lot_size": settings.lot_size,
+            "default_be_min": settings.be_min_pct,
+            "default_roi_min": settings.roi_min_pct,
             "market_open": is_market_open(),
             "market_label": market_status_label(),
         },
@@ -694,6 +713,268 @@ async def ws_options(
             payload["needs_relogin"] = needs_relogin
             payload["upstox_connected"] = bool(status["token"]) and not needs_relogin
 
+            await websocket.send_json(payload)
+            await asyncio.sleep(interval)
+    except WebSocketDisconnect:
+        return
+
+
+def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str = "manual") -> int:
+    now = _utcnow()
+    count = 0
+    for item in items:
+        existing = db.execute(
+            select(StockOptionRow).where(
+                StockOptionRow.symbol == item.symbol,
+                StockOptionRow.expiry == item.expiry,
+                StockOptionRow.strike == item.strike,
+                StockOptionRow.option_type == item.option_type,
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            db.add(
+                StockOptionRow(
+                    symbol=item.symbol,
+                    expiry=item.expiry,
+                    strike=item.strike,
+                    option_type=item.option_type,
+                    ltp=item.ltp,
+                    spot_price=item.spot_price,
+                    lot_size=item.lot_size,
+                    source=source,
+                    updated_at=now,
+                )
+            )
+        else:
+            existing.ltp = item.ltp
+            if item.spot_price is not None:
+                existing.spot_price = item.spot_price
+            existing.lot_size = item.lot_size
+            existing.source = source
+            existing.updated_at = now
+        count += 1
+    db.commit()
+    return count
+
+
+def _build_stock_options_response(
+    db: Session,
+    symbol: Optional[str] = None,
+    target_price: Optional[float] = None,
+    spot_override: Optional[float] = None,
+    be_min: float = settings.be_min_pct,
+    roi_min: float = settings.roi_min_pct,
+    classification: Optional[str] = None,
+    side: str = "BUY",
+) -> StockOptionsResponse:
+    norm_side = side.strip().upper()
+    if norm_side not in ("BUY", "SELL"):
+        raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'.")
+
+    symbols = list(
+        db.execute(select(StockOptionRow.symbol).distinct().order_by(StockOptionRow.symbol)).scalars()
+    )
+    selected_symbol = symbol.strip().upper() if symbol and symbol.strip() else None
+    if selected_symbol == "ALL":
+        selected_symbol = None
+
+    query = select(StockOptionRow).order_by(
+        StockOptionRow.symbol, StockOptionRow.strike, StockOptionRow.option_type
+    )
+    if selected_symbol:
+        query = query.where(StockOptionRow.symbol == selected_symbol)
+    rows_db = list(db.execute(query).scalars())
+
+    counts = {"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0}
+    computed_rows: list[StockOptionRowComputed] = []
+
+    for r in rows_db:
+        effective_spot = spot_override if spot_override is not None else r.spot_price
+        metrics = compute_option_metrics(
+            option_type=r.option_type,
+            strike=r.strike,
+            ltp=r.ltp,
+            nifty_spot=effective_spot,
+            target_nifty=target_price,
+            lot_size=r.lot_size,
+        )
+        b_pct = break_even_pct(metrics["break_even"], effective_spot)
+        cls = classify_option(b_pct, metrics["roi_pct"], be_min=be_min, roi_min=roi_min)
+        margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size)
+        counts[cls] = counts.get(cls, 0) + 1
+
+        computed_rows.append(
+            StockOptionRowComputed(
+                id=r.id,
+                symbol=r.symbol,
+                expiry=r.expiry,
+                strike=r.strike,
+                option_type=r.option_type,
+                ltp=r.ltp,
+                spot_price=effective_spot,
+                lot_size=r.lot_size,
+                source=r.source,
+                updated_at=r.updated_at,
+                break_even=metrics["break_even"],
+                be_pct=b_pct,
+                roi_pct=metrics["roi_pct"],
+                margin=margin,
+                classification=cls,
+            )
+        )
+
+    computed_rows.sort(
+        key=lambda row: (
+            _CLASSIFICATION_RANK.get(row.classification, 3),
+            row.symbol,
+            row.strike,
+            row.option_type,
+        )
+    )
+
+    if classification:
+        norm_cls = classification.strip().upper()
+        if norm_cls != "ALL":
+            computed_rows = [row for row in computed_rows if row.classification == norm_cls]
+
+    return StockOptionsResponse(
+        market_open=is_market_open(),
+        market_label=market_status_label(),
+        be_min=be_min,
+        roi_min=roi_min,
+        side=norm_side,
+        selected_symbol=selected_symbol,
+        symbols=symbols,
+        target_price=target_price,
+        counts=counts,
+        rows=computed_rows,
+    )
+
+
+@app.get("/api/stocks/options", response_model=StockOptionsResponse)
+def get_stock_options(
+    symbol: Optional[str] = Query(default=None),
+    target_price: Optional[float] = Query(default=None, gt=0),
+    spot_price: Optional[float] = Query(default=None, gt=0),
+    be_min: float = Query(default=settings.be_min_pct, ge=0),
+    roi_min: float = Query(default=settings.roi_min_pct),
+    classification: Optional[str] = Query(default=None),
+    side: str = Query(default="BUY"),
+    db: Session = Depends(get_db),
+):
+    return _build_stock_options_response(
+        db=db,
+        symbol=symbol,
+        target_price=target_price,
+        spot_override=spot_price,
+        be_min=be_min,
+        roi_min=roi_min,
+        classification=classification,
+        side=side,
+    )
+
+
+@app.post("/api/stocks/manual")
+def add_stock_options_manual(
+    payload: list[StockOptionRowIn] | StockOptionRowIn,
+    db: Session = Depends(get_db),
+):
+    items = payload if isinstance(payload, list) else [payload]
+    if not items:
+        raise HTTPException(status_code=400, detail="No stock option rows provided.")
+    saved = _upsert_stock_rows(db, items, source="manual")
+    return {"saved": saved, "source": "manual"}
+
+
+@app.post("/api/stocks/csv")
+async def upload_stock_options_csv(
+    file: Optional[UploadFile] = File(default=None),
+    csv_text: Optional[str] = Form(default=None),
+    db: Session = Depends(get_db),
+):
+    if file is not None:
+        raw_bytes = await file.read()
+        content = raw_bytes.decode("utf-8-sig", errors="replace")
+    elif csv_text is not None:
+        content = csv_text
+    else:
+        raise HTTPException(status_code=400, detail="Provide a CSV file or csv_text.")
+
+    reader = csv.DictReader(io.StringIO(content.strip()))
+    if not reader.fieldnames:
+        raise HTTPException(status_code=400, detail="CSV appears empty or missing headers.")
+
+    normalized_fields = {f.strip().lower(): f for f in reader.fieldnames if f}
+    if not {"symbol", "expiry", "strike", "option_type"}.issubset(normalized_fields.keys()):
+        raise HTTPException(
+            status_code=400,
+            detail="CSV must include columns: symbol, expiry, strike, option_type (optional: ltp, spot_price, lot_size).",
+        )
+
+    valid_items: list[StockOptionRowIn] = []
+    errors: list[str] = []
+    for idx, row in enumerate(reader, start=2):
+        try:
+            lowered = {k.strip().lower(): v for k, v in row.items() if k}
+            valid_items.append(
+                StockOptionRowIn(
+                    symbol=lowered["symbol"],
+                    expiry=lowered["expiry"],
+                    strike=float(lowered["strike"]),
+                    option_type=lowered["option_type"],
+                    ltp=_parse_optional_float(lowered.get("ltp")),
+                    spot_price=_parse_optional_float(lowered.get("spot_price")),
+                    lot_size=_parse_optional_int(lowered.get("lot_size")) or settings.lot_size,
+                )
+            )
+        except Exception as exc:
+            errors.append(f"Row {idx}: {exc}")
+
+    if not valid_items:
+        raise HTTPException(status_code=400, detail={"message": "No valid rows found.", "errors": errors})
+
+    saved = _upsert_stock_rows(db, valid_items, source="csv")
+    return {"saved": saved, "skipped": len(errors), "errors": errors, "source": "csv"}
+
+
+@app.delete("/api/stocks")
+def clear_stock_options(symbol: Optional[str] = Query(default=None), db: Session = Depends(get_db)):
+    query = db.query(StockOptionRow)
+    if symbol:
+        query = query.filter(StockOptionRow.symbol == symbol.strip().upper())
+    deleted = query.delete()
+    db.commit()
+    return {"deleted": deleted}
+
+
+@app.websocket("/ws/stocks")
+async def ws_stocks(
+    websocket: WebSocket,
+    symbol: Optional[str] = Query(default=None),
+    target_price: Optional[float] = Query(default=None),
+    spot_price: Optional[float] = Query(default=None),
+    be_min: float = Query(default=settings.be_min_pct),
+    roi_min: float = Query(default=settings.roi_min_pct),
+    classification: Optional[str] = Query(default=None),
+    side: str = Query(default="BUY"),
+    interval: int = Query(default=5, ge=2, le=60),
+    db: Session = Depends(get_db),
+):
+    await websocket.accept()
+    current_side = side if side.strip().upper() in ("BUY", "SELL") else "BUY"
+    try:
+        while True:
+            db.expire_all()
+            payload = _build_stock_options_response(
+                db=db,
+                symbol=symbol,
+                target_price=target_price,
+                spot_override=spot_price,
+                be_min=be_min,
+                roi_min=roi_min,
+                classification=classification,
+                side=current_side,
+            ).model_dump(mode="json")
             await websocket.send_json(payload)
             await asyncio.sleep(interval)
     except WebSocketDisconnect:

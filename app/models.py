@@ -63,3 +63,23 @@ class AppSetting(Base):
     value: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
+
+class StockOptionRow(Base):
+    """Stores an option contract snapshot for any F&O stock or index."""
+
+    __tablename__ = "stock_option_rows"
+    __table_args__ = (
+        UniqueConstraint("symbol", "expiry", "strike", "option_type", name="uq_stock_expiry_strike_type"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    expiry: Mapped[str] = mapped_column(String(32), index=True)
+    strike: Mapped[float] = mapped_column(Float, index=True)
+    option_type: Mapped[str] = mapped_column(String(4), index=True)
+    ltp: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    spot_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    lot_size: Mapped[int] = mapped_column(Integer, default=65)
+    source: Mapped[str] = mapped_column(String(24), default="manual")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+

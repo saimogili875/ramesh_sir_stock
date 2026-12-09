@@ -102,3 +102,54 @@ class TradeOut(BaseModel):
     created_at: datetime
     closed_at: Optional[datetime]
     pnl: Optional[float] = None
+
+
+class StockOptionRowIn(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=32)
+    expiry: str = Field(..., min_length=1, max_length=32)
+    strike: float = Field(..., gt=0)
+    option_type: Literal["CE", "PE"]
+    ltp: Optional[float] = Field(default=None, ge=0)
+    spot_price: Optional[float] = Field(default=None, gt=0)
+    lot_size: int = Field(default=65, ge=1)
+
+    @field_validator("symbol", "option_type", mode="before")
+    @classmethod
+    def upper_clean(cls, value: str) -> str:
+        return str(value).strip().upper()
+
+    @field_validator("expiry", mode="before")
+    @classmethod
+    def strip_stock_expiry(cls, value: str) -> str:
+        return str(value).strip()
+
+
+class StockOptionRowComputed(BaseModel):
+    id: int
+    symbol: str
+    expiry: str
+    strike: float
+    option_type: str
+    ltp: Optional[float]
+    spot_price: Optional[float]
+    lot_size: int
+    source: str
+    updated_at: datetime
+    break_even: Optional[float]
+    be_pct: Optional[float]
+    roi_pct: Optional[float]
+    margin: Optional[float]
+    classification: str
+
+
+class StockOptionsResponse(BaseModel):
+    market_open: bool
+    market_label: str
+    be_min: float = 10.0
+    roi_min: float = 6.0
+    side: str = "BUY"
+    selected_symbol: Optional[str]
+    symbols: list[str]
+    target_price: Optional[float]
+    counts: dict[str, int] = Field(default_factory=dict)
+    rows: list[StockOptionRowComputed]

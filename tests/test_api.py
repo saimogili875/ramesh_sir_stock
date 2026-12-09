@@ -291,4 +291,70 @@ def test_nse_holiday_is_market_closed():
     assert is_market_open(datetime(2026, 1, 26, 11, 0, tzinfo=ist)) is False
 
 
+def test_stocks_screener_page_and_api(client: TestClient):
+    page = client.get("/stocks")
+    assert page.status_code == 200
+    assert "Stock Options Screener" in page.text
+
+    js = client.get("/static/stocks.js")
+    assert js.status_code == 200
+    assert "loadStocks" in js.text
+
+    # Seed RELIANCE CE (QUALIFIED at target 1600), RELIANCE PE (REJECTED), and HDFCBANK (NO DATA)
+    post_resp = client.post(
+        "/api/stocks/manual",
+        json=[
+            {
+                "symbol": "RELIANCE",
+                "expiry": "2026-12-31",
+                "strike": 1400,
+                "option_type": "CE",
+                "ltp": 45.0,
+                "spot_price": 1280.0,
+                "lot_size": 500,
+            },
+            {
+                "symbol": "RELIANCE",
+                "expiry": "2026-12-31",
+                "strike": 1300,
+                "option_type": "PE",
+                "ltp": 38.0,
+                "spot_price": 1280.0,
+                "lot_size": 500,
+            },
+            {
+                "symbol": "HDFCBANK",
+                "expiry": "2026-12-31",
+                "strike": 1800,
+                "option_type": "CE",
+                "ltp": None,
+                "spot_price": 1750.0,
+                "lot_size": 550,
+            },
+        ],
+    )
+    assert post_resp.status_code == 200
+    assert post_resp.json()["saved"] == 3
+
+    resp = client.get(
+        "/api/stocks/options",
+        params={"target_price": 1600, "be_min": 10, "roi_min": 6, "side": "BUY"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert [r["classification"] for r in data["rows"]] == ["QUALIFIED", "REJECTED", "NO DATA"]
+    assert data["rows"][0]["symbol"] == "RELIANCE"
+    assert data["rows"][0]["margin"] == 22500.0
+    assert data["counts"] == {"QUALIFIED": 1, "PARTIAL": 0, "REJECTED": 1, "NO DATA": 1}
+
+    # Filter by symbol & classification
+    filtered = client.get(
+        "/api/stocks/options",
+        params={"symbol": "RELIANCE", "target_price": 1600, "classification": "QUALIFIED"},
+    ).json()
+    assert len(filtered["rows"]) == 1
+    assert filtered["rows"][0]["strike"] == 1400.0
+
+
+
 
