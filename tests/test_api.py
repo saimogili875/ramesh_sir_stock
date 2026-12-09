@@ -280,9 +280,13 @@ def test_options_classification_filters_and_missing_data(client: TestClient):
     ).json()
     assert sell_data["rows"][0]["margin"] is None
 
-    # Missing target_nifty -> NO DATA without crashing
+    # Missing target_nifty -> BE% < 10% gives REJECTED (early verdict), BE% >= 10% or missing LTP gives NO DATA
     no_target = client.get("/api/options", params={"expiry": "2026-12-10"}).json()
-    assert all(r["classification"] == "NO DATA" for r in no_target["rows"])
+    by_strike_type = {(r["strike"], r["option_type"]): r["classification"] for r in no_target["rows"]}
+    assert by_strike_type[(28500.0, "CE")] == "NO DATA"
+    assert by_strike_type[(26000.0, "PE")] == "NO DATA"
+    assert by_strike_type[(25800.0, "CE")] == "REJECTED"
+    assert by_strike_type[(25800.0, "PE")] == "REJECTED"
 
 
 def test_nse_holiday_is_market_closed():
@@ -338,22 +342,89 @@ def test_stocks_screener_page_and_api(client: TestClient):
 
     resp = client.get(
         "/api/stocks/options",
-        params={"target_price": 1600, "be_min": 10, "roi_min": 6, "side": "BUY"},
+        params={"symbol": "RELIANCE", "target_price": 1600, "be_min": 10, "roi_min": 6, "side": "BUY"},
     )
     assert resp.status_code == 200
     data = resp.json()
-    assert [r["classification"] for r in data["rows"]] == ["QUALIFIED", "REJECTED", "NO DATA"]
+    assert [r["classification"] for r in data["rows"]] == ["QUALIFIED", "REJECTED"]
     assert data["rows"][0]["symbol"] == "RELIANCE"
     assert data["rows"][0]["margin"] == 22500.0
-    assert data["counts"] == {"QUALIFIED": 1, "PARTIAL": 0, "REJECTED": 1, "NO DATA": 1}
+    assert data["rows"][0]["updated_at"].endswith("Z")
+    assert data["counts"] == {"QUALIFIED": 1, "PARTIAL": 0, "REJECTED": 1, "NO DATA": 0}
 
-    # Filter by symbol & classification
+
+def test_stocks_spot_override_directional_target_and_null_ltp(client: TestClient):
+    client.post(
+        "/api/stocks/manual",
+        json=[
+            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1400, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500},
+            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 3400, "option_type": "PE", "ltp": 50.0, "spot_price": 4000.0, "lot_size": 175},
+        ],
+    )
+
+    # 1) All Stocks ignores spot_price and target_price overrides, uses directional default move %
+    all_resp = client.get(
+        "/api/stocks/options",
+        params={"spot_price": 9999, "target_price": 9999, "default_move_pct": 15},
+    ).json()
+    rel = next(r for r in all_resp["rows"] if r["symbol"] == "RELIANCE")
+    tcs = next(r for r in all_resp["rows"] if r["symbol"] == "TCS")
+    assert rel["spot_price"] == 1280.0
+    assert rel["target_used"] == pytest.approx(1280.0 * 1.15, abs=0.01)  # CE up
+    assert tcs["spot_price"] == 4000.0
+    assert tcs["target_used"] == pytest.approx(4000.0 * 0.85, abs=0.01)  # PE down
+
+    # 2) Single stock applies spot_price override only to that stock
+    rel_only = client.get(
+        "/api/stocks/options",
+        params={"symbol": "RELIANCE", "spot_price": 1300.0},
+    ).json()
+    assert rel_only["rows"][0]["spot_price"] == 1300.0
+
+    # 3) Null LTP update does not erase existing LTP
+    client.post(
+        "/api/stocks/manual",
+        json={"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1400, "option_type": "CE", "ltp": None, "lot_size": 500},
+    )
+    after_null = client.get("/api/stocks/options", params={"symbol": "RELIANCE"}).json()
+    assert after_null["rows"][0]["ltp"] == 45.0
+
+
+def test_stocks_missing_lot_size_two_expiries_filters_and_xss(client: TestClient):
+    client.post(
+        "/api/stocks/manual",
+        json=[
+            {"symbol": "INFY", "expiry": "2026-12-31", "strike": 1900, "option_type": "CE", "ltp": 40.0, "spot_price": 1800.0, "lot_size": None},
+            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1400, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500},
+            {"symbol": "RELIANCE", "expiry": "2027-01-28", "strike": 1400, "option_type": "CE", "ltp": 75.0, "spot_price": 1280.0, "lot_size": 500},
+            {"symbol": "<img src=x onerror=alert(1)>", "expiry": "2026-12-31", "strike": 100, "option_type": "CE", "ltp": 10.0, "spot_price": 100.0, "lot_size": 100},
+        ],
+    )
+
+    # Missing lot_size -> NO DATA with reason "lot size missing", never 65
+    infy = client.get("/api/stocks/options", params={"symbol": "INFY"}).json()
+    assert infy["rows"][0]["lot_size"] is None
+    assert infy["rows"][0]["classification"] == "NO DATA"
+    assert infy["rows"][0]["no_data_reason"] == "lot size missing"
+
+    # Same strike with two expiries returns two distinct rows when expiry=ALL
+    rel_all = client.get("/api/stocks/options", params={"symbol": "RELIANCE", "expiry": "ALL"}).json()
+    assert len(rel_all["rows"]) == 2
+    assert {r["expiry"] for r in rel_all["rows"]} == {"2026-12-31", "2027-01-28"}
+
+    # Counts match filtered rows (max_cost=25000 keeps RELIANCE 1400 CE cost=22500 and <img...> cost=1000, excludes INFY None)
     filtered = client.get(
         "/api/stocks/options",
-        params={"symbol": "RELIANCE", "target_price": 1600, "classification": "QUALIFIED"},
+        params={"expiry": "2026-12-31", "option_type": "CE", "max_cost": 25000},
     ).json()
-    assert len(filtered["rows"]) == 1
-    assert filtered["rows"][0]["strike"] == 1400.0
+    assert filtered["total_matching"] == len(filtered["rows"])
+    assert sum(filtered["counts"].values()) == filtered["total_matching"]
+
+    # Frontend uses textContent/createElement (no unescaped innerHTML for symbol) and converts to Asia/Kolkata
+    js_text = client.get("/static/stocks.js").text
+    assert "textContent" in js_text
+    assert "Asia/Kolkata" in js_text
+    assert "Saved data (manual/CSV)" in js_text
 
 
 

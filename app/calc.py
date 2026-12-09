@@ -167,10 +167,15 @@ def classify_option(
     be_min: float = 10.0,
     roi_min: float = 6.0,
 ) -> str:
-    """Classify an option contract as QUALIFIED, PARTIAL, REJECTED, or NO DATA."""
-    if be_pct is None or roi_pct is None:
+    """Classify an option contract as QUALIFIED, PARTIAL, REJECTED, or NO DATA.
+
+    If BE % is below be_min and ROI % is None, returns REJECTED immediately.
+    """
+    if be_pct is None:
         return "NO DATA"
     be_ok = be_pct >= be_min
+    if roi_pct is None:
+        return "REJECTED" if not be_ok else "NO DATA"
     roi_ok = roi_pct >= roi_min
     if be_ok and roi_ok:
         return "QUALIFIED"

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_serializer, field_validator
 
 
 class OptionRowIn(BaseModel):
@@ -113,7 +113,7 @@ class StockOptionRowIn(BaseModel):
     option_type: Literal["CE", "PE"]
     ltp: Optional[float] = Field(default=None, ge=0)
     spot_price: Optional[float] = Field(default=None, gt=0)
-    lot_size: int = Field(default=65, ge=1)
+    lot_size: Optional[int] = Field(default=None, ge=1)
 
     @field_validator("symbol", "option_type", mode="before")
     @classmethod
@@ -134,7 +134,7 @@ class StockOptionRowComputed(BaseModel):
     option_type: str
     ltp: Optional[float]
     spot_price: Optional[float]
-    lot_size: int
+    lot_size: Optional[int]
     source: str
     updated_at: datetime
     break_even: Optional[float]
@@ -142,6 +142,13 @@ class StockOptionRowComputed(BaseModel):
     roi_pct: Optional[float]
     margin: Optional[float]
     classification: str
+    no_data_reason: Optional[str] = None
+    target_used: Optional[float] = None
+
+    @field_serializer("updated_at")
+    def serialize_updated_at(self, dt: datetime) -> str:
+        utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class StockOptionsResponse(BaseModel):
@@ -149,9 +156,13 @@ class StockOptionsResponse(BaseModel):
     market_label: str
     be_min: float = 10.0
     roi_min: float = 6.0
+    default_move_pct: float = 15.0
     side: str = "BUY"
     selected_symbol: Optional[str]
     symbols: list[str]
+    selected_expiry: Optional[str] = None
+    expiries: list[str] = Field(default_factory=list)
     target_price: Optional[float]
+    total_matching: int = 0
     counts: dict[str, int] = Field(default_factory=dict)
     rows: list[StockOptionRowComputed]

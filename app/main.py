@@ -294,9 +294,9 @@ def stocks_page(request: Request):
         "stocks.html",
         {
             "active_page": "stocks",
-            "default_lot_size": settings.lot_size,
             "default_be_min": settings.be_min_pct,
             "default_roi_min": settings.roi_min_pct,
+            "default_move_pct": settings.default_move_pct,
             "market_open": is_market_open(),
             "market_label": market_status_label(),
         },
@@ -847,10 +847,12 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
                 )
             )
         else:
-            existing.ltp = item.ltp
+            if item.ltp is not None:
+                existing.ltp = item.ltp
             if item.spot_price is not None:
                 existing.spot_price = item.spot_price
-            existing.lot_size = item.lot_size
+            if item.lot_size is not None:
+                existing.lot_size = item.lot_size
             existing.source = source
             existing.updated_at = now
         count += 1
@@ -861,10 +863,15 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
 def _build_stock_options_response(
     db: Session,
     symbol: Optional[str] = None,
+    expiry: Optional[str] = None,
     target_price: Optional[float] = None,
     spot_override: Optional[float] = None,
+    default_move_pct: float = settings.default_move_pct,
     be_min: float = settings.be_min_pct,
     roi_min: float = settings.roi_min_pct,
+    option_type: Optional[str] = None,
+    max_strike: Optional[float] = None,
+    max_cost: Optional[float] = None,
     classification: Optional[str] = None,
     side: str = "BUY",
 ) -> StockOptionsResponse:
@@ -879,31 +886,85 @@ def _build_stock_options_response(
     if selected_symbol == "ALL":
         selected_symbol = None
 
+    exp_query = select(StockOptionRow.expiry).distinct().order_by(StockOptionRow.expiry)
+    if selected_symbol:
+        exp_query = exp_query.where(StockOptionRow.symbol == selected_symbol)
+    expiries = list(db.execute(exp_query).scalars())
+
+    if expiry and expiry.strip().upper() == "ALL":
+        selected_expiry = None
+    elif expiry and expiry in expiries:
+        selected_expiry = expiry
+    else:
+        selected_expiry = expiries[0] if expiries else None
+
     query = select(StockOptionRow).order_by(
-        StockOptionRow.symbol, StockOptionRow.strike, StockOptionRow.option_type
+        StockOptionRow.symbol, StockOptionRow.expiry, StockOptionRow.strike, StockOptionRow.option_type
     )
     if selected_symbol:
         query = query.where(StockOptionRow.symbol == selected_symbol)
+    if selected_expiry:
+        query = query.where(StockOptionRow.expiry == selected_expiry)
     rows_db = list(db.execute(query).scalars())
+
+    norm_opt_type = option_type.strip().upper() if option_type and option_type.strip() else "ALL"
+    if norm_opt_type not in ("ALL", "CE", "PE"):
+        raise HTTPException(status_code=400, detail="option_type must be 'ALL', 'CE', or 'PE'.")
 
     counts = {"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0}
     computed_rows: list[StockOptionRowComputed] = []
 
     for r in rows_db:
-        effective_spot = spot_override if spot_override is not None else r.spot_price
-        metrics = compute_option_metrics(
-            option_type=r.option_type,
-            strike=r.strike,
-            ltp=r.ltp,
-            nifty_spot=effective_spot,
-            target_nifty=target_price,
-            lot_size=r.lot_size,
-        )
-        b_pct = break_even_pct(metrics["break_even"], effective_spot)
-        cls = classify_option(b_pct, metrics["roi_pct"], be_min=be_min, roi_min=roi_min)
-        margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size)
-        counts[cls] = counts.get(cls, 0) + 1
+        if norm_opt_type != "ALL" and r.option_type != norm_opt_type:
+            continue
+        if max_strike is not None and r.strike > max_strike:
+            continue
 
+        row_cost = (r.ltp * r.lot_size) if (r.ltp is not None and r.lot_size is not None and r.lot_size > 0) else None
+        if max_cost is not None and (row_cost is None or row_cost > max_cost):
+            continue
+
+        # Spot & target overrides apply ONLY when one specific stock is selected
+        effective_spot = spot_override if (selected_symbol and spot_override is not None) else r.spot_price
+        if selected_symbol and target_price is not None:
+            row_target: Optional[float] = target_price
+        elif effective_spot is not None:
+            factor = 1.0 + (default_move_pct / 100.0) if r.option_type == "CE" else 1.0 - (default_move_pct / 100.0)
+            row_target = round(effective_spot * factor, 2)
+        else:
+            row_target = None
+
+        no_data_reason: Optional[str] = None
+        if r.lot_size is None or r.lot_size <= 0:
+            be_val = None
+            b_pct = None
+            roi_val = None
+            margin = None
+            cls = "NO DATA"
+            no_data_reason = "lot size missing"
+        else:
+            metrics = compute_option_metrics(
+                option_type=r.option_type,
+                strike=r.strike,
+                ltp=r.ltp,
+                nifty_spot=effective_spot,
+                target_nifty=row_target,
+                lot_size=r.lot_size,
+            )
+            be_val = metrics["break_even"]
+            b_pct = break_even_pct(be_val, effective_spot)
+            roi_val = metrics["roi_pct"]
+            cls = classify_option(b_pct, roi_val, be_min=be_min, roi_min=roi_min)
+            margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size)
+            if cls == "NO DATA":
+                if r.ltp is None:
+                    no_data_reason = "LTP missing"
+                elif effective_spot is None:
+                    no_data_reason = "spot missing"
+                elif row_target is None:
+                    no_data_reason = "target missing"
+
+        counts[cls] = counts.get(cls, 0) + 1
         computed_rows.append(
             StockOptionRowComputed(
                 id=r.id,
@@ -916,37 +977,45 @@ def _build_stock_options_response(
                 lot_size=r.lot_size,
                 source=r.source,
                 updated_at=r.updated_at,
-                break_even=metrics["break_even"],
+                break_even=be_val,
                 be_pct=b_pct,
-                roi_pct=metrics["roi_pct"],
+                roi_pct=roi_val,
                 margin=margin,
                 classification=cls,
+                no_data_reason=no_data_reason,
+                target_used=row_target,
             )
         )
 
+    total_matching = len(computed_rows)
     computed_rows.sort(
         key=lambda row: (
             _CLASSIFICATION_RANK.get(row.classification, 3),
             row.symbol,
+            row.expiry,
             row.strike,
             row.option_type,
         )
     )
 
     if classification:
-        norm_cls = classification.strip().upper()
-        if norm_cls != "ALL":
-            computed_rows = [row for row in computed_rows if row.classification == norm_cls]
+        allowed = {c.strip().upper() for c in classification.split(",") if c.strip()}
+        if "ALL" not in allowed and allowed:
+            computed_rows = [row for row in computed_rows if row.classification in allowed]
 
     return StockOptionsResponse(
         market_open=is_market_open(),
         market_label=market_status_label(),
         be_min=be_min,
         roi_min=roi_min,
+        default_move_pct=default_move_pct,
         side=norm_side,
         selected_symbol=selected_symbol,
         symbols=symbols,
-        target_price=target_price,
+        selected_expiry=selected_expiry,
+        expiries=expiries,
+        target_price=target_price if selected_symbol else None,
+        total_matching=total_matching,
         counts=counts,
         rows=computed_rows,
     )
@@ -955,10 +1024,15 @@ def _build_stock_options_response(
 @app.get("/api/stocks/options", response_model=StockOptionsResponse)
 def get_stock_options(
     symbol: Optional[str] = Query(default=None),
+    expiry: Optional[str] = Query(default=None),
     target_price: Optional[float] = Query(default=None, gt=0),
     spot_price: Optional[float] = Query(default=None, gt=0),
+    default_move_pct: float = Query(default=settings.default_move_pct, ge=0),
     be_min: float = Query(default=settings.be_min_pct, ge=0),
     roi_min: float = Query(default=settings.roi_min_pct),
+    option_type: Optional[str] = Query(default=None),
+    max_strike: Optional[float] = Query(default=None, gt=0),
+    max_cost: Optional[float] = Query(default=None, ge=0),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
     db: Session = Depends(get_db),
@@ -966,10 +1040,15 @@ def get_stock_options(
     return _build_stock_options_response(
         db=db,
         symbol=symbol,
+        expiry=expiry,
         target_price=target_price,
         spot_override=spot_price,
+        default_move_pct=default_move_pct,
         be_min=be_min,
         roi_min=roi_min,
+        option_type=option_type,
+        max_strike=max_strike,
+        max_cost=max_cost,
         classification=classification,
         side=side,
     )
@@ -1025,7 +1104,7 @@ async def upload_stock_options_csv(
                     option_type=lowered["option_type"],
                     ltp=_parse_optional_float(lowered.get("ltp")),
                     spot_price=_parse_optional_float(lowered.get("spot_price")),
-                    lot_size=_parse_optional_int(lowered.get("lot_size")) or settings.lot_size,
+                    lot_size=_parse_optional_int(lowered.get("lot_size")),
                 )
             )
         except Exception as exc:
@@ -1052,15 +1131,21 @@ def clear_stock_options(symbol: Optional[str] = Query(default=None), db: Session
 async def ws_stocks(
     websocket: WebSocket,
     symbol: Optional[str] = Query(default=None),
+    expiry: Optional[str] = Query(default=None),
     target_price: Optional[float] = Query(default=None),
     spot_price: Optional[float] = Query(default=None),
+    default_move_pct: float = Query(default=settings.default_move_pct),
     be_min: float = Query(default=settings.be_min_pct),
     roi_min: float = Query(default=settings.roi_min_pct),
+    option_type: Optional[str] = Query(default=None),
+    max_strike: Optional[float] = Query(default=None),
+    max_cost: Optional[float] = Query(default=None),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
-    interval: int = Query(default=5, ge=2, le=60),
+    interval: int = Query(default=5, ge=1, le=60),
     db: Session = Depends(get_db),
 ):
+    # TODO: fetch stock option chains through the existing shared Upstox poller
     await websocket.accept()
     current_side = side if side.strip().upper() in ("BUY", "SELL") else "BUY"
     try:
@@ -1069,10 +1154,15 @@ async def ws_stocks(
             payload = _build_stock_options_response(
                 db=db,
                 symbol=symbol,
+                expiry=expiry,
                 target_price=target_price,
                 spot_override=spot_price,
+                default_move_pct=default_move_pct,
                 be_min=be_min,
                 roi_min=roi_min,
+                option_type=option_type,
+                max_strike=max_strike,
+                max_cost=max_cost,
                 classification=classification,
                 side=current_side,
             ).model_dump(mode="json")

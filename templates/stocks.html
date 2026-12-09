@@ -12,19 +12,39 @@
     </label>
 
     <label class="field">
-      <span>Spot Price Override</span>
-      <input id="stock-spot-input" type="number" step="0.05" placeholder="Use saved spot" />
+      <span>Expiry</span>
+      <select id="stock-expiry-select">
+        <option value="">Nearest expiry</option>
+      </select>
+    </label>
+
+    <label class="field">
+      <span>
+        Spot Price Override
+        <a href="#" id="stock-reset-spot" class="small-text" style="margin-left:0.4rem;color:var(--primary);">Reset spot</a>
+      </span>
+      <input id="stock-spot-input" type="number" step="0.05" placeholder="Select a stock first" title="Select a stock first" disabled />
     </label>
 
     <label class="field">
       <span>Target Price</span>
-      <input id="stock-target-input" type="number" step="0.05" placeholder="e.g. 1600" />
-      <span id="stock-target-hint" class="hint-text">Enter target price (or use +15% / -15%) to compute ROI</span>
+      <input id="stock-target-input" type="number" step="0.05" placeholder="Select a stock first" title="Select a stock first" disabled />
+      <span class="hint-text">Optional. Blank = use Default move % (CE up, PE down)</span>
     </label>
 
     <label class="field">
-      <span>Max SP (≤)</span>
-      <input id="stock-max-sp" type="number" step="50" placeholder="Optional SP limit" />
+      <span>Default move %</span>
+      <input id="stock-default-move" type="number" step="0.5" min="0" value="{{ default_move_pct }}" />
+    </label>
+
+    <label class="field">
+      <span>Max strike</span>
+      <input id="stock-max-strike" type="number" step="50" placeholder="Optional" />
+    </label>
+
+    <label class="field">
+      <span>Max cost (₹)</span>
+      <input id="stock-max-cost" type="number" step="500" min="0" placeholder="Optional" />
     </label>
 
     <label class="field">
@@ -54,16 +74,21 @@
       </div>
     </div>
 
-    <div class="controls-actions">
+    <div class="controls-actions" style="align-items:center;">
       <button id="stock-apply-btn" class="btn btn-primary" type="button">Shortlist</button>
+      <label class="small-text" style="display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;">
+        <input id="stock-include-partial" type="checkbox" />
+        Include PARTIAL
+      </label>
       <button id="stock-quick-sample-btn" class="btn btn-secondary" type="button">Load Sample Stocks</button>
       <button id="stock-toggle-entry-btn" class="btn btn-secondary" type="button">+ Manual / CSV</button>
     </div>
   </div>
 
   <div class="meta-strip">
-    <span>Feed: <strong id="stock-meta-feed">Connecting…</strong></span>
-    <span>Last Updated: <strong id="stock-meta-updated">—</strong></span>
+    <span>Feed: <strong id="stock-meta-feed">Saved data (manual/CSV)</strong></span>
+    <span>Last Updated (IST): <strong id="stock-meta-updated">—</strong></span>
+    <span id="stock-shortlist-line" class="summary-bar">0 contracts shortlisted from 0</span>
     <span id="stock-closed-note" class="muted hidden">Showing last saved data (Market Closed)</span>
   </div>
 </section>
@@ -109,8 +134,8 @@
           <input name="spot_price" type="number" step="0.05" placeholder="1280" />
         </label>
         <label class="field">
-          <span>Lot Size</span>
-          <input name="lot_size" type="number" min="1" value="500" />
+          <span>Lot Size *</span>
+          <input name="lot_size" type="number" min="1" placeholder="e.g. 500" required />
         </label>
       </div>
       <button class="btn btn-primary" type="submit">Save Stock Row</button>
@@ -152,6 +177,7 @@
       <thead>
         <tr>
           <th>Stock</th>
+          <th>Expiry</th>
           <th class="num">SP</th>
           <th>CE/PE</th>
           <th class="num">LTP</th>
@@ -164,10 +190,13 @@
       </thead>
       <tbody id="stock-tbody">
         <tr>
-          <td colspan="9" class="empty-cell">Loading stock option data…</td>
+          <td colspan="10" class="empty-cell">Loading stock option data…</td>
         </tr>
       </tbody>
     </table>
+  </div>
+  <div id="stock-spot-note" class="muted small-text" style="margin-top:0.6rem;">
+    Spot as of —
   </div>
 </section>
 {% endblock %}

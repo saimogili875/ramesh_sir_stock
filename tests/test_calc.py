@@ -142,6 +142,9 @@ def test_classify_option_all_classes_and_boundaries():
     assert classify_option(12.0, None) == "NO DATA"
     assert classify_option(None, None) == "NO DATA"
 
+    # Early verdict: BE % below minimum with ROI None -> REJECTED immediately
+    assert classify_option(5.0, None, be_min=10.0, roi_min=6.0) == "REJECTED"
+
 
 def test_margin_required_buy_and_sell():
     assert margin_required("BUY", 127.0, lot_size=65) == 8255.0
