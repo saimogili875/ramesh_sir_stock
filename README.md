@@ -53,6 +53,7 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    - `LOT_SIZE=65` (default Nifty lot size, configurable)
    - `BE_MIN_PCT=10` (minimum Break-Even distance % for `QUALIFIED`)
    - `ROI_MIN_PCT=6` (minimum ROI % at Target Nifty for `QUALIFIED`)
+   - `POLL_SECONDS=1` (shared background Upstox poll interval in seconds; never overlaps or multiplies across browser tabs)
    - `UPSTOX_API_KEY=...`
    - `UPSTOX_API_SECRET=...`
    - `UPSTOX_REDIRECT_URI=http://127.0.0.1:8000/auth/callback`

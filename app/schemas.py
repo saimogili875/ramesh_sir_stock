@@ -63,6 +63,8 @@ class OptionsResponse(BaseModel):
     target_nifty: Optional[float]
     selected_expiry: Optional[str]
     expiries: list[str]
+    last_fetch_time: Optional[str] = None
+    poll_seconds: float = 1.0
     counts: dict[str, int] = Field(default_factory=dict)
     rows: list[OptionRowComputed]
 

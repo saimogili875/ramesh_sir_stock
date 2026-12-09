@@ -2,10 +2,12 @@
   const stockSelect = document.getElementById("stock-select");
   const spotInput = document.getElementById("stock-spot-input");
   const targetInput = document.getElementById("stock-target-input");
+  const maxSpInput = document.getElementById("stock-max-sp");
   const targetHint = document.getElementById("stock-target-hint");
   const beMinInput = document.getElementById("stock-be-min");
   const roiMinInput = document.getElementById("stock-roi-min");
   const applyBtn = document.getElementById("stock-apply-btn");
+  const quickSampleBtn = document.getElementById("stock-quick-sample-btn");
   const toggleEntryBtn = document.getElementById("stock-toggle-entry-btn");
   const entryPanel = document.getElementById("stock-entry-panel");
   const tbody = document.getElementById("stock-tbody");
@@ -104,10 +106,12 @@
 
   function renderTable(rows) {
     tbody.innerHTML = "";
-    const filtered =
-      selectedType === "ALL"
-        ? rows || []
-        : (rows || []).filter((r) => r.option_type === selectedType);
+    const maxSp = maxSpInput && maxSpInput.value ? Number(maxSpInput.value) : null;
+    const filtered = (rows || []).filter((r) => {
+      if (selectedType !== "ALL" && r.option_type !== selectedType) return false;
+      if (maxSp !== null && !Number.isNaN(maxSp) && r.strike > maxSp) return false;
+      return true;
+    });
 
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
@@ -313,7 +317,7 @@
     }
   });
 
-  sampleBtn.addEventListener("click", async () => {
+  async function loadSampleStocks() {
     clearAlert();
     const sample = [
       { symbol: "RELIANCE", expiry: "2026-12-31", strike: 1400, option_type: "CE", ltp: 45, spot_price: 1280, lot_size: 500 },
@@ -336,7 +340,12 @@
     } catch (err) {
       showAlert(err.message);
     }
-  });
+  }
+
+  sampleBtn.addEventListener("click", loadSampleStocks);
+  if (quickSampleBtn) {
+    quickSampleBtn.addEventListener("click", loadSampleStocks);
+  }
 
   clearBtn.addEventListener("click", async () => {
     clearAlert();

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from fastapi import (
     Depends,
@@ -58,14 +60,106 @@ from app.upstox import (
     exchange_code_for_token,
     fetch_option_chain,
     get_token_status,
+    get_upstox_call_stats,
+    record_upstox_call,
     save_access_token,
 )
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+@dataclass
+class PollerState:
+    last_fetch_time: Optional[str] = None
+    last_warning: Optional[str] = None
+    needs_relogin: bool = False
+    backoff_seconds: float = settings.poll_seconds
+    active_expiry: Optional[str] = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+poller = PollerState()
+
+
+def _open_db_session() -> Session:
+    """Open a DB session respecting FastAPI dependency overrides in tests."""
+    provider = app.dependency_overrides.get(get_db, get_db)
+    gen = provider()
+    db = next(gen)
+    db._close_gen = gen  # type: ignore[attr-defined]
+    return db
+
+
+def _close_db_session(db: Session) -> None:
+    gen = getattr(db, "_close_gen", None)
+    if gen is not None:
+        with suppress(StopIteration):
+            next(gen)
+    else:
+        db.close()
+
+
+async def poll_upstox_once(db: Session) -> None:
+    """Run one non-overlapping Upstox option-chain poll cycle if market is open."""
+    if poller.lock.locked():
+        return
+    async with poller.lock:
+        if not is_market_open():
+            return
+        status = get_token_status(db)
+        if not status["token"] or status["needs_relogin"]:
+            return
+
+        record_upstox_call()
+        try:
+            items, _, resolved = await fetch_option_chain(
+                access_token=status["token"], expiry_date=poller.active_expiry
+            )
+            upsert_option_rows(db, items, source="upstox")
+            if poller.active_expiry is None and resolved:
+                poller.active_expiry = resolved
+            poller.last_fetch_time = datetime.now(IST).isoformat()
+            poller.last_warning = None
+            poller.needs_relogin = False
+            poller.backoff_seconds = settings.poll_seconds
+        except UpstoxError as exc:
+            poller.last_warning = exc.message
+            if exc.needs_relogin:
+                clear_access_token(db)
+                poller.needs_relogin = True
+                poller.backoff_seconds = settings.poll_seconds
+            elif exc.rate_limited:
+                poller.backoff_seconds = min(
+                    max(poller.backoff_seconds * 2, settings.poll_seconds * 2),
+                    10.0,
+                )
+
+
+async def _background_poller_loop() -> None:
+    while True:
+        db = _open_db_session()
+        try:
+            await poll_upstox_once(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            poller.last_warning = f"Poller error: {exc}"
+        finally:
+            _close_db_session(db)
+        await asyncio.sleep(max(0.1, poller.backoff_seconds))
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
-    yield
+    poller.backoff_seconds = settings.poll_seconds
+    poller_task = asyncio.create_task(_background_poller_loop())
+    try:
+        yield
+    finally:
+        poller_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await poller_task
 
 
 app = FastAPI(title="Nifty Options Dashboard", lifespan=lifespan)
@@ -218,6 +312,21 @@ def health():
     }
 
 
+@app.get("/api/status")
+def api_status():
+    stats = get_upstox_call_stats()
+    return {
+        "market_open": is_market_open(),
+        "market_label": market_status_label(),
+        "poll_seconds": settings.poll_seconds,
+        "backoff_seconds": poller.backoff_seconds,
+        "last_fetch_time": poller.last_fetch_time,
+        "last_warning": poller.last_warning,
+        "needs_relogin": poller.needs_relogin,
+        **stats,
+    }
+
+
 _CLASSIFICATION_RANK = {
     "QUALIFIED": 0,
     "PARTIAL": 1,
@@ -330,6 +439,8 @@ def _build_options_response(
         target_nifty=effective_target,
         selected_expiry=selected_expiry,
         expiries=expiries,
+        last_fetch_time=poller.last_fetch_time,
+        poll_seconds=settings.poll_seconds,
         counts=counts,
         rows=computed_rows,
     )
@@ -634,12 +745,14 @@ async def upstox_fetch(
             detail={"message": "Upstox not connected. Please log in first.", "needs_relogin": True},
         )
     try:
+        record_upstox_call()
         items, spot, resolved_expiry = await fetch_option_chain(
             access_token=status["token"], expiry_date=expiry
         )
     except UpstoxError as exc:
         if exc.needs_relogin:
             clear_access_token(db)
+            poller.needs_relogin = True
         raise HTTPException(
             status_code=exc.status_code,
             detail={
@@ -650,6 +763,11 @@ async def upstox_fetch(
         ) from exc
 
     saved = upsert_option_rows(db, items, source="upstox")
+    poller.last_fetch_time = datetime.now(IST).isoformat()
+    poller.last_warning = None
+    poller.needs_relogin = False
+    if resolved_expiry:
+        poller.active_expiry = resolved_expiry
     return {"saved": saved, "nifty_spot": spot, "expiry": resolved_expiry}
 
 
@@ -664,7 +782,7 @@ async def ws_options(
     roi_min: float = Query(default=settings.roi_min_pct),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
-    interval: int = Query(default=5, ge=2, le=60),
+    interval: int = Query(default=1, ge=1, le=60),
     db: Session = Depends(get_db),
 ):
     await websocket.accept()
@@ -680,24 +798,7 @@ async def ws_options(
     try:
         while True:
             db.expire_all()
-            warning: Optional[str] = None
-            needs_relogin = False
-
             status = get_token_status(db)
-            if is_market_open() and status["token"] and not status["needs_relogin"]:
-                try:
-                    items, _, resolved = await fetch_option_chain(
-                        access_token=status["token"], expiry_date=current_expiry
-                    )
-                    upsert_option_rows(db, items, source="upstox")
-                    if current_expiry is None and resolved:
-                        current_expiry = resolved
-                except UpstoxError as exc:
-                    warning = exc.message
-                    needs_relogin = exc.needs_relogin
-                    if exc.needs_relogin:
-                        clear_access_token(db)
-
             payload = _build_options_response(
                 db=db,
                 expiry=current_expiry,
@@ -709,9 +810,9 @@ async def ws_options(
                 classification=current_cls,
                 side=current_side,
             ).model_dump(mode="json")
-            payload["warning"] = warning
-            payload["needs_relogin"] = needs_relogin
-            payload["upstox_connected"] = bool(status["token"]) and not needs_relogin
+            payload["warning"] = poller.last_warning
+            payload["needs_relogin"] = poller.needs_relogin or status["needs_relogin"]
+            payload["upstox_connected"] = bool(status["token"]) and not payload["needs_relogin"]
 
             await websocket.send_json(payload)
             await asyncio.sleep(interval)

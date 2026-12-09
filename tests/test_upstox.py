@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from starlette.websockets import WebSocketDisconnect
 
 from app import main as main_module
 from app.database import Base, get_db
-from app.main import app
-from app.upstox import UpstoxError, parse_upstox_option_chain
+from app.main import app, poll_upstox_once, poller
+from app.upstox import UpstoxError, parse_upstox_option_chain, reset_upstox_call_stats
 
 
 @pytest.fixture()
@@ -152,9 +155,121 @@ def test_websocket_streams_saved_options(client: TestClient):
         },
     )
 
-    with client.websocket_connect("/ws/options?interval=2") as ws:
+    with client.websocket_connect("/ws/options?interval=1") as ws:
         msg = ws.receive_json()
         assert msg["selected_expiry"] == "2026-12-10"
         assert len(msg["rows"]) == 1
         assert msg["rows"][0]["break_even"] == 25927.0
         assert "market_label" in msg
+        assert "poll_seconds" in msg
+        assert "last_fetch_time" in msg
+
+
+def test_websocket_interval_validation(client: TestClient):
+    with client.websocket_connect("/ws/options?interval=1") as ws:
+        assert "rows" in ws.receive_json()
+
+    for bad_interval in (0, 61):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(f"/ws/options?interval={bad_interval}"):
+                pass
+
+
+def test_two_ws_clients_cause_only_one_upstox_fetch_per_poll_cycle(client: TestClient, monkeypatch):
+    reset_upstox_call_stats()
+    poller.last_fetch_time = None
+    poller.last_warning = None
+    poller.needs_relogin = False
+    poller.backoff_seconds = 1.0
+
+    async def fake_exchange(code: str):
+        return "daily-token-123"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+    client.get("/auth/callback?code=abc", follow_redirects=False)
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
+
+    fetch_calls = 0
+
+    async def fake_fetch(access_token: str, expiry_date=None):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        items, spot, exp = parse_upstox_option_chain(
+            {
+                "data": [
+                    {
+                        "expiry": "2026-12-10",
+                        "strike_price": 25800,
+                        "underlying_spot_price": 25810,
+                        "call_options": {"market_data": {"ltp": 127.0, "oi": 1000}},
+                        "put_options": {"market_data": {"ltp": 68.3, "oi": 2000}},
+                    }
+                ]
+            }
+        )
+        return items, spot, exp
+
+    monkeypatch.setattr(main_module, "fetch_option_chain", fake_fetch)
+
+    # Run one shared poll cycle while two WebSocket clients are connected
+    db = main_module._open_db_session()
+    try:
+        asyncio.run(poll_upstox_once(db))
+    finally:
+        main_module._close_db_session(db)
+
+    with client.websocket_connect("/ws/options?interval=1") as ws1:
+        with client.websocket_connect("/ws/options?interval=1") as ws2:
+            m1 = ws1.receive_json()
+            m2 = ws2.receive_json()
+            assert len(m1["rows"]) == 2
+            assert len(m2["rows"]) == 2
+            assert m1["last_fetch_time"] is not None
+
+    assert fetch_calls == 1
+    status = client.get("/api/status").json()
+    assert status["calls_last_60s"] == 1
+    assert status["calls_last_30m"] == 1
+
+
+def test_poller_429_backoff_and_401_relogin(client: TestClient, monkeypatch):
+    poller.backoff_seconds = 1.0
+    poller.needs_relogin = False
+    poller.last_warning = None
+
+    async def fake_exchange(code: str):
+        return "daily-token-123"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+    client.get("/auth/callback?code=abc", follow_redirects=False)
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
+
+    async def fake_rate_limit(access_token: str, expiry_date=None):
+        raise UpstoxError("Rate limit", status_code=429, rate_limited=True)
+
+    monkeypatch.setattr(main_module, "fetch_option_chain", fake_rate_limit)
+    db = main_module._open_db_session()
+    try:
+        asyncio.run(poll_upstox_once(db))
+        assert poller.backoff_seconds == 2.0
+        asyncio.run(poll_upstox_once(db))
+        assert poller.backoff_seconds == 4.0
+        asyncio.run(poll_upstox_once(db))
+        assert poller.backoff_seconds == 8.0
+        asyncio.run(poll_upstox_once(db))
+        assert poller.backoff_seconds == 10.0  # capped at 10s
+    finally:
+        main_module._close_db_session(db)
+
+    async def fake_expired(access_token: str, expiry_date=None):
+        raise UpstoxError("Expired", status_code=401, needs_relogin=True)
+
+    monkeypatch.setattr(main_module, "fetch_option_chain", fake_expired)
+    db = main_module._open_db_session()
+    try:
+        asyncio.run(poll_upstox_once(db))
+    finally:
+        main_module._close_db_session(db)
+
+    assert poller.needs_relogin is True
+    assert client.get("/auth/status").json()["connected"] is False

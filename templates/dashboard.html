@@ -37,6 +37,16 @@
       <input id="lot-input" type="number" min="1" step="1" value="{{ default_lot_size }}" />
     </label>
 
+    <label class="field">
+      <span>Refresh</span>
+      <select id="refresh-select">
+        <option value="1">1s</option>
+        <option value="2">2s</option>
+        <option value="5">5s</option>
+        <option value="10">10s</option>
+      </select>
+    </label>
+
     <div class="field">
       <span>Option Type</span>
       <div class="toggle-group" id="type-toggle">
@@ -65,7 +75,8 @@
   <div class="meta-strip">
     <span>Spot: <strong id="meta-spot">—</strong></span>
     <span>ATM Strike: <strong id="meta-atm">—</strong></span>
-    <span>Last Updated: <strong id="meta-updated">—</strong></span>
+    <span>Last Updated (IST): <strong id="meta-updated">—</strong></span>
+    <span id="stale-badge" class="badge badge-closed hidden">Stale data</span>
     <span>Feed: <strong id="meta-feed">Connecting…</strong></span>
     <span>Upstox: <strong id="meta-upstox">Checking…</strong></span>
     <span id="meta-closed-note" class="muted hidden">Showing last saved data (Market Closed)</span>

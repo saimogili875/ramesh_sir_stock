@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from datetime import datetime
 from typing import Any, Optional
 from urllib.parse import urlencode
@@ -25,6 +26,35 @@ UPSTOX_MARGIN_URL = "https://api.upstox.com/v2/charges/margin"
 
 _MARGIN_CACHE_TTL = 60.0
 _MARGIN_CACHE: dict[tuple[str, int], tuple[float, Optional[float]]] = {}
+_CALL_TIMESTAMPS: deque[float] = deque()
+
+
+def record_upstox_call() -> None:
+    """Record an Upstox API call timestamp for rate-limit monitoring."""
+    now = time.monotonic()
+    _CALL_TIMESTAMPS.append(now)
+    cutoff = now - 1800.0
+    while _CALL_TIMESTAMPS and _CALL_TIMESTAMPS[0] < cutoff:
+        _CALL_TIMESTAMPS.popleft()
+
+
+def get_upstox_call_stats() -> dict[str, int]:
+    """Return Upstox API call counts in the last 60s and 30m."""
+    now = time.monotonic()
+    cutoff_30m = now - 1800.0
+    while _CALL_TIMESTAMPS and _CALL_TIMESTAMPS[0] < cutoff_30m:
+        _CALL_TIMESTAMPS.popleft()
+    cutoff_60s = now - 60.0
+    calls_60s = sum(1 for ts in _CALL_TIMESTAMPS if ts >= cutoff_60s)
+    return {
+        "calls_last_60s": calls_60s,
+        "calls_last_30m": len(_CALL_TIMESTAMPS),
+    }
+
+
+def reset_upstox_call_stats() -> None:
+    """Clear recorded Upstox call timestamps (useful for tests)."""
+    _CALL_TIMESTAMPS.clear()
 
 TOKEN_KEY = "upstox_access_token"
 TOKEN_DATE_KEY = "upstox_token_date"

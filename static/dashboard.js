@@ -1,4 +1,6 @@
 (() => {
+  const REFRESH_STORAGE_KEY = "nifty_refresh_interval";
+
   const expirySelect = document.getElementById("expiry-select");
   const spotInput = document.getElementById("spot-input");
   const targetInput = document.getElementById("target-input");
@@ -6,6 +8,7 @@
   const beMinInput = document.getElementById("be-min-input");
   const roiMinInput = document.getElementById("roi-min-input");
   const lotInput = document.getElementById("lot-input");
+  const refreshSelect = document.getElementById("refresh-select");
   const applyBtn = document.getElementById("apply-btn");
   const toggleEntryBtn = document.getElementById("toggle-entry-btn");
   const entryPanel = document.getElementById("entry-panel");
@@ -15,6 +18,7 @@
   const metaSpot = document.getElementById("meta-spot");
   const metaAtm = document.getElementById("meta-atm");
   const metaUpdated = document.getElementById("meta-updated");
+  const staleBadge = document.getElementById("stale-badge");
   const metaFeed = document.getElementById("meta-feed");
   const metaUpstox = document.getElementById("meta-upstox");
   const metaClosedNote = document.getElementById("meta-closed-note");
@@ -38,6 +42,19 @@
   let selectedClass = "ALL";
   let ws = null;
   let wsReconnectTimer = null;
+  let lastExpiriesKey = "";
+
+  const savedRefresh = localStorage.getItem(REFRESH_STORAGE_KEY);
+  if (savedRefresh && ["1", "2", "5", "10"].includes(savedRefresh)) {
+    refreshSelect.value = savedRefresh;
+  } else {
+    refreshSelect.value = "1";
+  }
+
+  function getRefreshInterval() {
+    const val = Number(refreshSelect.value || "1");
+    return Number.isFinite(val) && val >= 1 ? val : 1;
+  }
 
   function showAlert(message, kind = "error") {
     alertBanner.textContent = message;
@@ -67,7 +84,24 @@
     return Number(val).toLocaleString("en-IN");
   }
 
-  function buildQuery() {
+  function fmtIST(isoString) {
+    if (!isoString) return "—";
+    const dt = new Date(isoString);
+    if (Number.isNaN(dt.getTime())) return "—";
+    return (
+      new Intl.DateTimeFormat("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: true,
+      }).format(dt) + " IST"
+    );
+  }
+
+  function buildQuery(includeInterval = false) {
     const params = new URLSearchParams();
     if (expirySelect.value) params.set("expiry", expirySelect.value);
     if (spotInput.value) params.set("nifty_spot", spotInput.value);
@@ -77,10 +111,15 @@
     if (roiMinInput.value !== "") params.set("roi_min", roiMinInput.value);
     params.set("side", selectedSide);
     if (selectedClass !== "ALL") params.set("classification", selectedClass);
+    if (includeInterval) params.set("interval", String(getRefreshInterval()));
     return params.toString();
   }
 
   function renderExpiries(expiries, selected) {
+    const key = `${(expiries || []).join(",")}|${selected || ""}`;
+    if (key === lastExpiriesKey) return;
+    lastExpiriesKey = key;
+
     expirySelect.innerHTML = "";
     if (!expiries || expiries.length === 0) {
       const opt = document.createElement("option");
@@ -111,62 +150,123 @@
     }
   }
 
+  function buildRowCells(row) {
+    const zoneClass =
+      row.moneyness === "ITM"
+        ? "badge-itm"
+        : row.moneyness === "ATM"
+        ? "badge-atm"
+        : "badge-otm";
+
+    const roiClass =
+      row.roi_pct === null || row.roi_pct === undefined
+        ? ""
+        : row.roi_pct >= 0
+        ? "pos"
+        : "neg";
+
+    const { badgeClass } = classificationMeta(row.classification);
+
+    return [
+      {
+        html: `<strong>${fmtInt(row.strike)}</strong>${row.moneyness ? ` <span class="badge ${zoneClass}">${row.moneyness}</span>` : ""}`,
+        cls: "",
+      },
+      { html: row.option_type, cls: "" },
+      { html: fmtNum(row.ltp, 2), cls: "num" },
+      { html: fmtNum(row.break_even, 2), cls: "num" },
+      {
+        html: row.be_pct !== null && row.be_pct !== undefined ? fmtNum(row.be_pct, 2) + "%" : "—",
+        cls: "num",
+      },
+      {
+        html: row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 1) + "%" : "—",
+        cls: `num ${roiClass}`.trim(),
+      },
+      {
+        html: row.margin !== null && row.margin !== undefined ? "₹" + fmtNum(row.margin, 2) : "—",
+        cls: "num",
+      },
+      { html: `<span class="badge ${badgeClass}">${row.classification}</span>`, cls: "" },
+    ];
+  }
+
+  function updateRowElement(tr, row) {
+    const { rowClass } = classificationMeta(row.classification);
+    const nextRowClass = row.is_atm ? `${rowClass} row-atm` : rowClass;
+    if (tr.className !== nextRowClass) {
+      tr.className = nextRowClass;
+    }
+
+    const cells = buildRowCells(row);
+    while (tr.children.length < cells.length) {
+      tr.appendChild(document.createElement("td"));
+    }
+    cells.forEach((cell, idx) => {
+      const td = tr.children[idx];
+      if (td.className !== cell.cls) td.className = cell.cls;
+      if (td.innerHTML !== cell.html) td.innerHTML = cell.html;
+    });
+  }
+
   function renderTable(rows) {
-    tbody.innerHTML = "";
     const filtered =
       selectedType === "ALL"
         ? rows || []
         : (rows || []).filter((r) => r.option_type === selectedType);
 
     if (filtered.length === 0) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 8;
-      td.className = "empty-cell";
-      td.textContent =
-        "No matching option rows. Click '+ Manual / CSV' to add rows or adjust filters.";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">No matching option rows. Click '+ Manual / CSV' to add rows or adjust filters.</td></tr>`;
       return;
     }
 
-    for (const row of filtered) {
-      const tr = document.createElement("tr");
-      const { rowClass, badgeClass } = classificationMeta(row.classification);
-      tr.classList.add(rowClass);
-      if (row.is_atm) {
-        tr.classList.add("row-atm");
+    const existingByKey = new Map();
+    for (const tr of Array.from(tbody.children)) {
+      if (tr.dataset && tr.dataset.key) {
+        existingByKey.set(tr.dataset.key, tr);
+      } else {
+        tr.remove();
       }
-
-      const zoneClass =
-        row.moneyness === "ITM"
-          ? "badge-itm"
-          : row.moneyness === "ATM"
-          ? "badge-atm"
-          : "badge-otm";
-
-      const roiClass =
-        row.roi_pct === null || row.roi_pct === undefined
-          ? ""
-          : row.roi_pct >= 0
-          ? "pos"
-          : "neg";
-
-      tr.innerHTML = `
-        <td>
-          <strong>${fmtInt(row.strike)}</strong>
-          ${row.moneyness ? `<span class="badge ${zoneClass}">${row.moneyness}</span>` : ""}
-        </td>
-        <td>${row.option_type}</td>
-        <td class="num">${fmtNum(row.ltp, 2)}</td>
-        <td class="num">${fmtNum(row.break_even, 2)}</td>
-        <td class="num">${row.be_pct !== null && row.be_pct !== undefined ? fmtNum(row.be_pct, 2) + "%" : "—"}</td>
-        <td class="num ${roiClass}">${row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 1) + "%" : "—"}</td>
-        <td class="num">${row.margin !== null && row.margin !== undefined ? "₹" + fmtNum(row.margin, 2) : "—"}</td>
-        <td><span class="badge ${badgeClass}">${row.classification}</span></td>
-      `;
-      tbody.appendChild(tr);
     }
+
+    const desiredKeys = new Set();
+    filtered.forEach((row, index) => {
+      const key = `${row.expiry}|${row.strike}|${row.option_type}`;
+      desiredKeys.add(key);
+      let tr = existingByKey.get(key);
+      if (!tr) {
+        tr = document.createElement("tr");
+        tr.dataset.key = key;
+      }
+      updateRowElement(tr, row);
+
+      const currentAtIdx = tbody.children[index];
+      if (currentAtIdx !== tr) {
+        tbody.insertBefore(tr, currentAtIdx || null);
+      }
+    });
+
+    for (const [key, tr] of existingByKey.entries()) {
+      if (!desiredKeys.has(key)) {
+        tr.remove();
+      }
+    }
+  }
+
+  function updateStaleness(lastFetchIso, fallbackUpdatedIso) {
+    const refIso = lastFetchIso || fallbackUpdatedIso;
+    if (!refIso) {
+      staleBadge.classList.add("hidden");
+      return;
+    }
+    const refTime = new Date(refIso).getTime();
+    if (Number.isNaN(refTime)) {
+      staleBadge.classList.add("hidden");
+      return;
+    }
+    const ageSeconds = (Date.now() - refTime) / 1000;
+    const isStale = ageSeconds > 3 * getRefreshInterval();
+    staleBadge.classList.toggle("hidden", !isStale);
   }
 
   function applyOptionsPayload(data) {
@@ -187,11 +287,10 @@
     metaSpot.textContent = data.nifty_spot !== null ? fmtNum(data.nifty_spot, 2) : "—";
     metaAtm.textContent = data.atm_strike !== null ? fmtInt(data.atm_strike) : "—";
 
-    const latestUpdate =
-      data.rows && data.rows.length > 0
-        ? new Date(data.rows[0].updated_at).toLocaleString()
-        : "—";
-    metaUpdated.textContent = latestUpdate;
+    const rowUpdated = data.rows && data.rows.length > 0 ? data.rows[0].updated_at : null;
+    const displayTime = data.last_fetch_time || rowUpdated;
+    metaUpdated.textContent = fmtIST(displayTime);
+    updateStaleness(data.last_fetch_time, rowUpdated);
 
     if (data.warning) {
       showAlert(data.warning, "error");
@@ -208,7 +307,7 @@
     clearAlert();
     updateTargetHint();
     try {
-      const qs = buildQuery();
+      const qs = buildQuery(false);
       const resp = await fetch(`/api/options${qs ? "?" + qs : ""}`);
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
@@ -252,14 +351,15 @@
       ws = null;
     }
 
+    const interval = getRefreshInterval();
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const qs = buildQuery();
+    const qs = buildQuery(true);
     const url = `${proto}//${window.location.host}/ws/options${qs ? "?" + qs : ""}`;
 
     try {
       ws = new WebSocket(url);
       ws.onopen = () => {
-        metaFeed.textContent = "Live WebSocket (5s)";
+        metaFeed.textContent = `Live WebSocket (${interval}s)`;
       };
       ws.onmessage = (event) => {
         try {
@@ -271,7 +371,7 @@
       };
       ws.onclose = () => {
         metaFeed.textContent = "Reconnecting…";
-        wsReconnectTimer = setTimeout(connectWebSocket, 5000);
+        wsReconnectTimer = setTimeout(connectWebSocket, 3000);
       };
       ws.onerror = () => {
         metaFeed.textContent = "Manual / Polling fallback";
@@ -289,6 +389,11 @@
   applyBtn.addEventListener("click", applyAndReconnect);
   expirySelect.addEventListener("change", applyAndReconnect);
   targetInput.addEventListener("input", updateTargetHint);
+
+  refreshSelect.addEventListener("change", () => {
+    localStorage.setItem(REFRESH_STORAGE_KEY, refreshSelect.value);
+    connectWebSocket();
+  });
 
   typeButtons.forEach((btn) => {
     btn.addEventListener("click", () => {

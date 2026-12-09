@@ -17,9 +17,14 @@
     </label>
 
     <label class="field">
-      <span>Target Price *</span>
-      <input id="stock-target-input" type="number" step="0.05" placeholder="e.g. 1600" required />
-      <span id="stock-target-hint" class="hint-text">Enter target price to compute ROI</span>
+      <span>Target Price</span>
+      <input id="stock-target-input" type="number" step="0.05" placeholder="e.g. 1600" />
+      <span id="stock-target-hint" class="hint-text">Enter target price (or use +15% / -15%) to compute ROI</span>
+    </label>
+
+    <label class="field">
+      <span>Max SP (≤)</span>
+      <input id="stock-max-sp" type="number" step="50" placeholder="Optional SP limit" />
     </label>
 
     <label class="field">
@@ -50,7 +55,8 @@
     </div>
 
     <div class="controls-actions">
-      <button id="stock-apply-btn" class="btn btn-primary" type="button">Apply</button>
+      <button id="stock-apply-btn" class="btn btn-primary" type="button">Shortlist</button>
+      <button id="stock-quick-sample-btn" class="btn btn-secondary" type="button">Load Sample Stocks</button>
       <button id="stock-toggle-entry-btn" class="btn btn-secondary" type="button">+ Manual / CSV</button>
     </div>
   </div>
