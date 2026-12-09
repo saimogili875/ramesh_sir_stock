@@ -13,6 +13,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.instruments import chunk_keys
 from app.models import AppSetting
 from app.schemas import OptionRowIn
 
@@ -23,6 +24,7 @@ UPSTOX_TOKEN_URL = "https://api.upstox.com/v2/login/authorization/token"
 UPSTOX_OPTION_CHAIN_URL = "https://api.upstox.com/v2/option/chain"
 UPSTOX_CONTRACTS_URL = "https://api.upstox.com/v2/option/contract"
 UPSTOX_MARGIN_URL = "https://api.upstox.com/v2/charges/margin"
+UPSTOX_LTP_URL = "https://api.upstox.com/v2/market-quote/ltp"
 
 _MARGIN_CACHE_TTL = 60.0
 _MARGIN_CACHE: dict[tuple[str, int], tuple[float, Optional[float]]] = {}
@@ -195,6 +197,53 @@ async def exchange_code_for_token(
             await http.aclose()
 
 
+async def fetch_ltp_batch(
+    access_token: str,
+    instrument_keys: list[str],
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, float]:
+    """Fetch last_price for up to 500 instrument keys per Upstox LTP request."""
+    if not instrument_keys:
+        return {}
+
+    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
+    results: dict[str, float] = {}
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {access_token}",
+    }
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        for batch in chunk_keys(unique_keys, max_size=500):
+            record_upstox_call()
+            resp = await http.get(
+                UPSTOX_LTP_URL,
+                params={"instrument_key": ",".join(batch)},
+                headers=headers,
+            )
+            payload = _handle_upstox_response(resp)
+            data = payload.get("data") or {}
+            for dict_key, item in data.items():
+                if not isinstance(item, dict):
+                    continue
+                ltp_raw = item.get("last_price")
+                if ltp_raw is None:
+                    continue
+                token = str(item.get("instrument_token") or dict_key)
+                results[token] = float(ltp_raw)
+                # Also map colon-normalized form if needed
+                if dict_key not in results:
+                    results[dict_key] = float(ltp_raw)
+        return results
+    except httpx.HTTPError as exc:
+        raise UpstoxError(f"Network error fetching LTP batch: {exc}") from exc
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
 async def fetch_nearest_expiry(
     access_token: str, client: Optional[httpx.AsyncClient] = None
 ) -> str:
@@ -219,6 +268,53 @@ async def fetch_nearest_expiry(
         return expiries[0]
     except httpx.HTTPError as exc:
         raise UpstoxError(f"Network error fetching expiries: {exc}") from exc
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_ltp_batch(
+    access_token: str,
+    instrument_keys: list[str],
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, float]:
+    """Fetch last_price for up to 500 instrument keys per Upstox LTP request."""
+    if not instrument_keys:
+        return {}
+
+    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
+    results: dict[str, float] = {}
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {access_token}",
+    }
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        for batch in chunk_keys(unique_keys, max_size=500):
+            record_upstox_call()
+            resp = await http.get(
+                UPSTOX_LTP_URL,
+                params={"instrument_key": ",".join(batch)},
+                headers=headers,
+            )
+            payload = _handle_upstox_response(resp)
+            data = payload.get("data") or {}
+            for dict_key, item in data.items():
+                if not isinstance(item, dict):
+                    continue
+                ltp_raw = item.get("last_price")
+                if ltp_raw is None:
+                    continue
+                token = str(item.get("instrument_token") or dict_key)
+                results[token] = float(ltp_raw)
+                # Also map colon-normalized form if needed
+                if dict_key not in results:
+                    results[dict_key] = float(ltp_raw)
+        return results
+    except httpx.HTTPError as exc:
+        raise UpstoxError(f"Network error fetching LTP batch: {exc}") from exc
     finally:
         if owns_client:
             await http.aclose()
@@ -295,6 +391,53 @@ async def fetch_option_chain(
             await http.aclose()
 
 
+async def fetch_ltp_batch(
+    access_token: str,
+    instrument_keys: list[str],
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, float]:
+    """Fetch last_price for up to 500 instrument keys per Upstox LTP request."""
+    if not instrument_keys:
+        return {}
+
+    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
+    results: dict[str, float] = {}
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {access_token}",
+    }
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        for batch in chunk_keys(unique_keys, max_size=500):
+            record_upstox_call()
+            resp = await http.get(
+                UPSTOX_LTP_URL,
+                params={"instrument_key": ",".join(batch)},
+                headers=headers,
+            )
+            payload = _handle_upstox_response(resp)
+            data = payload.get("data") or {}
+            for dict_key, item in data.items():
+                if not isinstance(item, dict):
+                    continue
+                ltp_raw = item.get("last_price")
+                if ltp_raw is None:
+                    continue
+                token = str(item.get("instrument_token") or dict_key)
+                results[token] = float(ltp_raw)
+                # Also map colon-normalized form if needed
+                if dict_key not in results:
+                    results[dict_key] = float(ltp_raw)
+        return results
+    except httpx.HTTPError as exc:
+        raise UpstoxError(f"Network error fetching LTP batch: {exc}") from exc
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
 async def fetch_sell_margin(
     access_token: str,
     instrument_key: str,
@@ -338,6 +481,53 @@ async def fetch_sell_margin(
     except Exception:
         _MARGIN_CACHE[cache_key] = (now, None)
         return None
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_ltp_batch(
+    access_token: str,
+    instrument_keys: list[str],
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, float]:
+    """Fetch last_price for up to 500 instrument keys per Upstox LTP request."""
+    if not instrument_keys:
+        return {}
+
+    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
+    results: dict[str, float] = {}
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {access_token}",
+    }
+
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        for batch in chunk_keys(unique_keys, max_size=500):
+            record_upstox_call()
+            resp = await http.get(
+                UPSTOX_LTP_URL,
+                params={"instrument_key": ",".join(batch)},
+                headers=headers,
+            )
+            payload = _handle_upstox_response(resp)
+            data = payload.get("data") or {}
+            for dict_key, item in data.items():
+                if not isinstance(item, dict):
+                    continue
+                ltp_raw = item.get("last_price")
+                if ltp_raw is None:
+                    continue
+                token = str(item.get("instrument_token") or dict_key)
+                results[token] = float(ltp_raw)
+                # Also map colon-normalized form if needed
+                if dict_key not in results:
+                    results[dict_key] = float(ltp_raw)
+        return results
+    except httpx.HTTPError as exc:
+        raise UpstoxError(f"Network error fetching LTP batch: {exc}") from exc
     finally:
         if owns_client:
             await http.aclose()

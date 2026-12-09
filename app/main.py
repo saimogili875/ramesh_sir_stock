@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import math
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -52,12 +53,19 @@ from app.schemas import (
     TradeCloseIn,
     TradeIn,
     TradeOut,
+    VisibleStocksIn,
+)
+from app.instruments import (
+    StockUniverse,
+    load_or_download_instruments,
+    select_strikes_around_spot,
 )
 from app.upstox import (
     UpstoxError,
     build_login_url,
     clear_access_token,
     exchange_code_for_token,
+    fetch_ltp_batch,
     fetch_option_chain,
     get_token_status,
     get_upstox_call_stats,
@@ -79,6 +87,156 @@ class PollerState:
 
 
 poller = PollerState()
+
+
+@dataclass
+class StockPollerState:
+    universe: StockUniverse = field(default_factory=StockUniverse)
+    instruments_loading: bool = False
+    visible_symbols: set[str] = field(default_factory=set)
+    selected_symbols: set[str] = field(default_factory=set)
+    qualified_symbols: set[str] = field(default_factory=set)
+    warm_cursor: int = 0
+    active_expiry: Optional[str] = None
+    last_fetch_time: Optional[str] = None
+    last_warning: Optional[str] = None
+    needs_relogin: bool = False
+    throttled: bool = False
+    effective_hot_poll: float = settings.hot_poll_seconds
+    backoff_seconds: float = settings.hot_poll_seconds
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+stock_poller = StockPollerState()
+
+
+def select_tier_symbols(
+    universe: StockUniverse,
+    hot_set: set[str],
+    warm_cursor: int,
+    hot_poll_seconds: float,
+    warm_sweep_seconds: float,
+) -> tuple[list[str], list[str], int]:
+    """Split universe stocks into HOT tier and a rotating WARM chunk."""
+    hot = sorted(s for s in hot_set if s in universe.stocks)
+    warm_pool = sorted(s for s in universe.stocks if s not in hot_set)
+    if not warm_pool:
+        return hot, [], 0
+    steps_per_sweep = max(1, int(math.ceil(warm_sweep_seconds / max(0.5, hot_poll_seconds))))
+    chunk_size = max(1, int(math.ceil(len(warm_pool) / steps_per_sweep)))
+    warm_batch = [
+        warm_pool[(warm_cursor + i) % len(warm_pool)]
+        for i in range(min(chunk_size, len(warm_pool)))
+    ]
+    next_cursor = (warm_cursor + len(warm_batch)) % len(warm_pool)
+    return hot, warm_batch, next_cursor
+
+
+def _update_call_budget_throttle() -> None:
+    calls_30m = get_upstox_call_stats()["calls_last_30m"]
+    max_calls = max(1, settings.max_calls_per_30min)
+    if calls_30m >= int(max_calls * 0.90):
+        stock_poller.throttled = True
+        stock_poller.effective_hot_poll = 5.0
+    elif calls_30m >= int(max_calls * 0.75):
+        stock_poller.throttled = True
+        stock_poller.effective_hot_poll = 2.0
+    else:
+        stock_poller.throttled = False
+        stock_poller.effective_hot_poll = settings.hot_poll_seconds
+
+
+async def poll_stocks_once(db: Session) -> None:
+    """Run one non-overlapping tiered stock F&O poll cycle if market is open."""
+    if stock_poller.lock.locked():
+        return
+    async with stock_poller.lock:
+        _update_call_budget_throttle()
+        if not is_market_open():
+            return
+        status = get_token_status(db)
+        if not status["token"] or status["needs_relogin"]:
+            return
+        if not stock_poller.universe.stocks:
+            return
+
+        hot_set = (
+            stock_poller.visible_symbols
+            | stock_poller.selected_symbols
+            | stock_poller.qualified_symbols
+        )
+        hot, warm_batch, next_cursor = select_tier_symbols(
+            stock_poller.universe,
+            hot_set,
+            stock_poller.warm_cursor,
+            stock_poller.effective_hot_poll,
+            settings.warm_sweep_seconds,
+        )
+        batch_symbols = list(dict.fromkeys(hot + warm_batch))
+        if not batch_symbols:
+            return
+
+        target_expiry = stock_poller.active_expiry or stock_poller.universe.nearest_expiry
+        if not target_expiry:
+            return
+
+        try:
+            eq_keys = [stock_poller.universe.stocks[s].eq_instrument_key for s in batch_symbols]
+            spot_map = await fetch_ltp_batch(status["token"], eq_keys)
+
+            contracts_to_fetch = []
+            symbol_spots: dict[str, float] = {}
+            for sym in batch_symbols:
+                entry = stock_poller.universe.stocks[sym]
+                spot = spot_map.get(entry.eq_instrument_key)
+                if spot is None or spot <= 0:
+                    continue
+                symbol_spots[sym] = spot
+                strikes = entry.strikes_by_expiry.get(target_expiry, [])
+                chosen_strikes = set(
+                    select_strikes_around_spot(strikes, spot, window=settings.stock_atm_window)
+                )
+                for c in entry.contracts_by_expiry.get(target_expiry, []):
+                    if c.strike in chosen_strikes:
+                        contracts_to_fetch.append(c)
+
+            if contracts_to_fetch:
+                ltp_map = await fetch_ltp_batch(
+                    status["token"], [c.instrument_key for c in contracts_to_fetch]
+                )
+                upsert_items: list[StockOptionRowIn] = []
+                for c in contracts_to_fetch:
+                    ltp = ltp_map.get(c.instrument_key)
+                    upsert_items.append(
+                        StockOptionRowIn(
+                            symbol=c.symbol,
+                            expiry=c.expiry,
+                            strike=c.strike,
+                            option_type=c.option_type,
+                            ltp=ltp,
+                            spot_price=symbol_spots.get(c.symbol),
+                            lot_size=c.lot_size,
+                        )
+                    )
+                if upsert_items:
+                    _upsert_stock_rows(db, upsert_items, source="upstox")
+
+            stock_poller.warm_cursor = next_cursor
+            stock_poller.last_fetch_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            stock_poller.last_warning = None
+            stock_poller.needs_relogin = False
+            stock_poller.backoff_seconds = stock_poller.effective_hot_poll
+        except UpstoxError as exc:
+            stock_poller.last_warning = exc.message
+            if exc.needs_relogin:
+                clear_access_token(db)
+                stock_poller.needs_relogin = True
+                stock_poller.backoff_seconds = stock_poller.effective_hot_poll
+            elif exc.rate_limited:
+                stock_poller.backoff_seconds = min(
+                    max(stock_poller.backoff_seconds * 2, 2.0),
+                    10.0,
+                )
 
 
 def _open_db_session() -> Session:
@@ -135,29 +293,54 @@ async def poll_upstox_once(db: Session) -> None:
                 )
 
 
+async def _refresh_instruments_loop() -> None:
+    cache_path = BASE_DIR / settings.instruments_cache_path
+    while True:
+        stock_poller.instruments_loading = True
+        try:
+            universe = await load_or_download_instruments(cache_path)
+            stock_poller.universe = universe
+            if universe.warning:
+                stock_poller.last_warning = universe.warning
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            stock_poller.last_warning = f"Instruments error: {exc}"
+        finally:
+            stock_poller.instruments_loading = False
+        await asyncio.sleep(3600)
+
+
 async def _background_poller_loop() -> None:
     while True:
         db = _open_db_session()
         try:
             await poll_upstox_once(db)
+            await poll_stocks_once(db)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             poller.last_warning = f"Poller error: {exc}"
         finally:
             _close_db_session(db)
-        await asyncio.sleep(max(0.1, poller.backoff_seconds))
+        wait_sec = max(0.1, min(poller.backoff_seconds, stock_poller.backoff_seconds))
+        await asyncio.sleep(wait_sec)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
     poller.backoff_seconds = settings.poll_seconds
+    stock_poller.backoff_seconds = settings.hot_poll_seconds
+    instruments_task = asyncio.create_task(_refresh_instruments_loop())
     poller_task = asyncio.create_task(_background_poller_loop())
     try:
         yield
     finally:
+        instruments_task.cancel()
         poller_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await instruments_task
         with suppress(asyncio.CancelledError):
             await poller_task
 
@@ -167,6 +350,16 @@ app = FastAPI(title="Nifty Options Dashboard", lifespan=lifespan)
 BASE_DIR = Path(__file__).resolve().parent.parent
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+
+
+def _asset_version(filename: str) -> str:
+    try:
+        return str(int((BASE_DIR / "static" / filename).stat().st_mtime))
+    except OSError:
+        return "1"
+
+
+templates.env.globals["asset_v"] = _asset_version
 
 
 def _utcnow() -> datetime:
@@ -297,6 +490,8 @@ def stocks_page(request: Request):
             "default_be_min": settings.be_min_pct,
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
+            "hot_poll_seconds": settings.hot_poll_seconds,
+            "warm_sweep_seconds": settings.warm_sweep_seconds,
             "market_open": is_market_open(),
             "market_label": market_status_label(),
         },
@@ -874,29 +1069,44 @@ def _build_stock_options_response(
     max_cost: Optional[float] = None,
     classification: Optional[str] = None,
     side: str = "BUY",
+    search: Optional[str] = None,
+    sort: str = "classification",
+    page: int = 1,
+    page_size: int = 50,
 ) -> StockOptionsResponse:
     norm_side = side.strip().upper()
     if norm_side not in ("BUY", "SELL"):
         raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'.")
 
-    symbols = list(
+    db_symbols = list(
         db.execute(select(StockOptionRow.symbol).distinct().order_by(StockOptionRow.symbol)).scalars()
     )
+    universe_symbols = list(stock_poller.universe.stocks.keys())
+    symbols = sorted(set(db_symbols) | set(universe_symbols))
+
     selected_symbol = symbol.strip().upper() if symbol and symbol.strip() else None
     if selected_symbol == "ALL":
         selected_symbol = None
+    if selected_symbol:
+        stock_poller.selected_symbols = {selected_symbol}
 
     exp_query = select(StockOptionRow.expiry).distinct().order_by(StockOptionRow.expiry)
     if selected_symbol:
         exp_query = exp_query.where(StockOptionRow.symbol == selected_symbol)
-    expiries = list(db.execute(exp_query).scalars())
+    db_expiries = list(db.execute(exp_query).scalars())
+    expiries = sorted(set(db_expiries) | set(stock_poller.universe.expiries))
 
     if expiry and expiry.strip().upper() == "ALL":
         selected_expiry = None
     elif expiry and expiry in expiries:
         selected_expiry = expiry
+    elif stock_poller.universe.nearest_expiry in expiries:
+        selected_expiry = stock_poller.universe.nearest_expiry
     else:
         selected_expiry = expiries[0] if expiries else None
+
+    if selected_expiry:
+        stock_poller.active_expiry = selected_expiry
 
     query = select(StockOptionRow).order_by(
         StockOptionRow.symbol, StockOptionRow.expiry, StockOptionRow.strike, StockOptionRow.option_type
@@ -911,10 +1121,15 @@ def _build_stock_options_response(
     if norm_opt_type not in ("ALL", "CE", "PE"):
         raise HTTPException(status_code=400, detail="option_type must be 'ALL', 'CE', or 'PE'.")
 
+    search_term = search.strip().upper() if search and search.strip() else None
+    now_utc = _utcnow()
     counts = {"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0}
     computed_rows: list[StockOptionRowComputed] = []
+    qualified_syms: set[str] = set()
 
     for r in rows_db:
+        if search_term and search_term not in r.symbol.upper():
+            continue
         if norm_opt_type != "ALL" and r.option_type != norm_opt_type:
             continue
         if max_strike is not None and r.strike > max_strike:
@@ -924,7 +1139,6 @@ def _build_stock_options_response(
         if max_cost is not None and (row_cost is None or row_cost > max_cost):
             continue
 
-        # Spot & target overrides apply ONLY when one specific stock is selected
         effective_spot = spot_override if (selected_symbol and spot_override is not None) else r.spot_price
         if selected_symbol and target_price is not None:
             row_target: Optional[float] = target_price
@@ -964,6 +1178,16 @@ def _build_stock_options_response(
                 elif row_target is None:
                     no_data_reason = "target missing"
 
+        if cls == "QUALIFIED":
+            qualified_syms.add(r.symbol)
+
+        updated_utc = (
+            r.updated_at.replace(tzinfo=timezone.utc)
+            if r.updated_at.tzinfo is None
+            else r.updated_at.astimezone(timezone.utc)
+        )
+        age_sec = round(max(0.0, (now_utc - updated_utc).total_seconds()), 1)
+
         counts[cls] = counts.get(cls, 0) + 1
         computed_rows.append(
             StockOptionRowComputed(
@@ -976,7 +1200,7 @@ def _build_stock_options_response(
                 spot_price=effective_spot,
                 lot_size=r.lot_size,
                 source=r.source,
-                updated_at=r.updated_at,
+                updated_at=updated_utc,
                 break_even=be_val,
                 be_pct=b_pct,
                 roi_pct=roi_val,
@@ -984,24 +1208,52 @@ def _build_stock_options_response(
                 classification=cls,
                 no_data_reason=no_data_reason,
                 target_used=row_target,
+                price_age_seconds=age_sec,
             )
         )
 
+    stock_poller.qualified_symbols = qualified_syms
     total_matching = len(computed_rows)
-    computed_rows.sort(
-        key=lambda row: (
-            _CLASSIFICATION_RANK.get(row.classification, 3),
-            row.symbol,
-            row.expiry,
-            row.strike,
-            row.option_type,
+
+    sort_key = (sort or "classification").strip().lower()
+    if sort_key == "be_pct":
+        computed_rows.sort(key=lambda row: (-(row.be_pct if row.be_pct is not None else -1.0), row.symbol, row.strike))
+    elif sort_key == "roi_pct":
+        computed_rows.sort(key=lambda row: (-(row.roi_pct if row.roi_pct is not None else -1e9), row.symbol, row.strike))
+    elif sort_key == "margin":
+        computed_rows.sort(key=lambda row: (row.margin if row.margin is not None else 1e12, row.symbol, row.strike))
+    elif sort_key == "symbol":
+        computed_rows.sort(key=lambda row: (row.symbol, row.expiry, row.strike, row.option_type))
+    else:
+        computed_rows.sort(
+            key=lambda row: (
+                _CLASSIFICATION_RANK.get(row.classification, 3),
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
         )
-    )
 
     if classification:
         allowed = {c.strip().upper() for c in classification.split(",") if c.strip()}
         if "ALL" not in allowed and allowed:
             computed_rows = [row for row in computed_rows if row.classification in allowed]
+
+    total_rows = len(computed_rows)
+    safe_page_size = max(1, min(page_size, 200))
+    safe_page = max(1, page)
+    start_idx = (safe_page - 1) * safe_page_size
+    paged_rows = computed_rows[start_idx : start_idx + safe_page_size]
+
+    token_status = get_token_status(db)
+    needs_relogin = stock_poller.needs_relogin or token_status["needs_relogin"]
+    upstox_connected = bool(token_status["token"]) and not needs_relogin
+    hot_set = (
+        stock_poller.visible_symbols
+        | stock_poller.selected_symbols
+        | stock_poller.qualified_symbols
+    )
 
     return StockOptionsResponse(
         market_open=is_market_open(),
@@ -1016,9 +1268,32 @@ def _build_stock_options_response(
         expiries=expiries,
         target_price=target_price if selected_symbol else None,
         total_matching=total_matching,
+        total_rows=total_rows,
+        page=safe_page,
+        page_size=safe_page_size,
+        stocks_loaded=len(db_symbols),
+        stocks_total=len(stock_poller.universe.stocks),
+        hot_count=len(hot_set),
+        hot_poll_seconds=stock_poller.effective_hot_poll,
+        warm_sweep_seconds=settings.warm_sweep_seconds,
+        last_fetch_time=stock_poller.last_fetch_time,
+        poll_seconds=stock_poller.effective_hot_poll,
+        throttled=stock_poller.throttled,
+        upstox_connected=upstox_connected,
+        needs_relogin=needs_relogin,
+        instruments_loading=stock_poller.instruments_loading,
+        warning=stock_poller.last_warning,
         counts=counts,
-        rows=computed_rows,
+        rows=paged_rows,
     )
+
+
+@app.post("/api/stocks/visible")
+def set_visible_stocks(payload: VisibleStocksIn):
+    stock_poller.visible_symbols = {
+        s.strip().upper() for s in payload.symbols if s and s.strip()
+    }
+    return {"visible_count": len(stock_poller.visible_symbols)}
 
 
 @app.get("/api/stocks/options", response_model=StockOptionsResponse)
@@ -1035,6 +1310,10 @@ def get_stock_options(
     max_cost: Optional[float] = Query(default=None, ge=0),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
+    search: Optional[str] = Query(default=None),
+    sort: str = Query(default="classification"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
 ):
     return _build_stock_options_response(
@@ -1051,6 +1330,10 @@ def get_stock_options(
         max_cost=max_cost,
         classification=classification,
         side=side,
+        search=search,
+        sort=sort,
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -1142,10 +1425,13 @@ async def ws_stocks(
     max_cost: Optional[float] = Query(default=None),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
-    interval: int = Query(default=5, ge=1, le=60),
+    search: Optional[str] = Query(default=None),
+    sort: str = Query(default="classification"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    interval: int = Query(default=1, ge=1, le=60),
     db: Session = Depends(get_db),
 ):
-    # TODO: fetch stock option chains through the existing shared Upstox poller
     await websocket.accept()
     current_side = side if side.strip().upper() in ("BUY", "SELL") else "BUY"
     try:
@@ -1165,6 +1451,10 @@ async def ws_stocks(
                 max_cost=max_cost,
                 classification=classification,
                 side=current_side,
+                search=search,
+                sort=sort,
+                page=page,
+                page_size=page_size,
             ).model_dump(mode="json")
             await websocket.send_json(payload)
             await asyncio.sleep(interval)

@@ -424,7 +424,7 @@ def test_stocks_missing_lot_size_two_expiries_filters_and_xss(client: TestClient
     js_text = client.get("/static/stocks.js").text
     assert "textContent" in js_text
     assert "Asia/Kolkata" in js_text
-    assert "Saved data (manual/CSV)" in js_text
+    assert "Last fetch" in js_text
 
 
 

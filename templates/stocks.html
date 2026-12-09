@@ -5,6 +5,11 @@
 <section class="panel controls-panel">
   <div class="controls-grid">
     <label class="field">
+      <span>Search Stock</span>
+      <input id="stock-search-input" type="text" placeholder="e.g. RELIANCE, TCS" />
+    </label>
+
+    <label class="field">
       <span>Stock</span>
       <select id="stock-select">
         <option value="ALL">All Stocks</option>
@@ -21,15 +26,19 @@
     <label class="field">
       <span>
         Spot Price Override
-        <a href="#" id="stock-reset-spot" class="small-text" style="margin-left:0.4rem;color:var(--primary);">Reset spot</a>
+        <a href="#" id="stock-reset-spot" class="small-text" style="margin-left:0.4rem;color:var(--primary);">Reset</a>
       </span>
-      <input id="stock-spot-input" type="number" step="0.05" placeholder="Select a stock first" title="Select a stock first" disabled />
+      <input id="stock-spot-input" type="number" step="0.05" placeholder="Select one stock to use this" title="Select one stock to use this" disabled />
+      <span id="stock-spot-hint" class="hint-text">Select one stock to use this</span>
     </label>
 
     <label class="field">
-      <span>Target Price</span>
-      <input id="stock-target-input" type="number" step="0.05" placeholder="Select a stock first" title="Select a stock first" disabled />
-      <span class="hint-text">Optional. Blank = use Default move % (CE up, PE down)</span>
+      <span>
+        Target Price
+        <a href="#" id="stock-reset-target" class="small-text" style="margin-left:0.4rem;color:var(--primary);">Reset</a>
+      </span>
+      <input id="stock-target-input" type="number" step="0.05" placeholder="Select one stock to use this" title="Select one stock to use this" disabled />
+      <span id="stock-target-hint" class="hint-text">Select one stock to use this</span>
     </label>
 
     <label class="field">
@@ -57,6 +66,27 @@
       <input id="stock-roi-min" type="number" step="0.5" value="{{ default_roi_min }}" />
     </label>
 
+    <label class="field">
+      <span>Refresh</span>
+      <select id="stock-refresh-select">
+        <option value="1">1s</option>
+        <option value="2">2s</option>
+        <option value="5">5s</option>
+        <option value="10">10s</option>
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Sort</span>
+      <select id="stock-sort-select">
+        <option value="classification">Class</option>
+        <option value="be_pct">BE %</option>
+        <option value="roi_pct">ROI %</option>
+        <option value="margin">Margin</option>
+        <option value="symbol">Stock</option>
+      </select>
+    </label>
+
     <div class="field">
       <span>CE / PE</span>
       <div class="toggle-group" id="stock-type-toggle">
@@ -80,22 +110,24 @@
         <input id="stock-include-partial" type="checkbox" />
         Include PARTIAL
       </label>
-      <button id="stock-quick-sample-btn" class="btn btn-secondary" type="button">Load Sample Stocks</button>
+      <button id="stock-show-all-btn" class="btn btn-secondary" type="button">Show all classes</button>
       <button id="stock-toggle-entry-btn" class="btn btn-secondary" type="button">+ Manual / CSV</button>
+      <a id="stock-relogin-link" href="/auth/login" class="btn btn-secondary hidden" style="text-decoration:none;">Re-login Upstox</a>
     </div>
   </div>
 
   <div class="meta-strip">
-    <span>Feed: <strong id="stock-meta-feed">Saved data (manual/CSV)</strong></span>
-    <span>Last Updated (IST): <strong id="stock-meta-updated">—</strong></span>
+    <span id="stock-status-line">Loaded 0 of 0 F&amp;O stocks | Last fetch — | Hot: 0 stocks @{{ hot_poll_seconds|int }}s | Others @{{ warm_sweep_seconds|int }}s</span>
+    <span id="stock-throttled-badge" class="badge badge-closed hidden">Throttled</span>
+    <span id="stock-delayed-badge" class="badge badge-closed hidden">Update delayed</span>
     <span id="stock-shortlist-line" class="summary-bar">0 contracts shortlisted from 0</span>
-    <span id="stock-closed-note" class="muted hidden">Showing last saved data (Market Closed)</span>
+    <span id="stock-closed-note" class="muted hidden">Market closed, showing last saved data</span>
   </div>
 </section>
 
 <section id="stock-entry-panel" class="panel hidden">
   <div class="panel-header">
-    <h2>Stock Option Manual &amp; CSV Entry</h2>
+    <h2>Manual &amp; CSV Fallback</h2>
     <div class="panel-actions">
       <button id="stock-sample-btn" class="btn btn-secondary btn-sm" type="button">Load Sample Stocks</button>
       <button id="stock-clear-btn" class="btn btn-danger btn-sm" type="button">Clear All</button>
@@ -138,7 +170,7 @@
           <input name="lot_size" type="number" min="1" placeholder="e.g. 500" required />
         </label>
       </div>
-      <button class="btn btn-primary" type="submit">Save Stock Row</button>
+      <button id="stock-manual-submit-btn" class="btn btn-primary" type="submit">Save Stock Row</button>
     </form>
 
     <form id="stock-csv-form" class="entry-card">
@@ -154,7 +186,7 @@
       ></textarea>
       <div class="csv-upload-row">
         <input id="stock-csv-file" type="file" accept=".csv,text/csv" />
-        <button class="btn btn-primary" type="submit">Import CSV</button>
+        <button id="stock-csv-submit-btn" class="btn btn-primary" type="submit">Import CSV</button>
       </div>
     </form>
   </div>
@@ -163,8 +195,8 @@
 <section class="panel">
   <div class="table-toolbar">
     <div class="chip-row" id="stock-class-chips">
-      <button type="button" class="chip active" data-class="ALL">All</button>
-      <button type="button" class="chip" data-class="QUALIFIED">Qualified</button>
+      <button type="button" class="chip" data-class="ALL">All</button>
+      <button type="button" class="chip active" data-class="QUALIFIED">Qualified</button>
       <button type="button" class="chip" data-class="PARTIAL">Partial</button>
       <button type="button" class="chip" data-class="REJECTED">Rejected</button>
     </div>
@@ -190,17 +222,34 @@
       </thead>
       <tbody id="stock-tbody">
         <tr>
-          <td colspan="10" class="empty-cell">Loading stock option data…</td>
+          <td colspan="10" class="empty-cell">Loading instruments...</td>
         </tr>
       </tbody>
     </table>
   </div>
-  <div id="stock-spot-note" class="muted small-text" style="margin-top:0.6rem;">
-    Spot as of —
+
+  <div class="pager-bar">
+    <div id="stock-spot-note" class="muted small-text">
+      Spot as of —
+    </div>
+    <div class="action-group" style="align-items:center;">
+      <label class="small-text muted" style="display:inline-flex;align-items:center;gap:0.35rem;">
+        Rows:
+        <select id="stock-page-size" style="background:var(--bg);color:var(--text);border:1px solid var(--panel-border);border-radius:6px;padding:0.25rem 0.4rem;">
+          <option value="25">25</option>
+          <option value="50" selected>50</option>
+          <option value="100">100</option>
+          <option value="200">200</option>
+        </select>
+      </label>
+      <button id="stock-prev-btn" class="btn btn-secondary btn-sm" type="button">Prev</button>
+      <span id="stock-page-info" class="small-text muted">Page 1 of 1</span>
+      <button id="stock-next-btn" class="btn btn-secondary btn-sm" type="button">Next</button>
+    </div>
   </div>
 </section>
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/stocks.js"></script>
+<script src="/static/stocks.js?v={{ asset_v('stocks.js') }}"></script>
 {% endblock %}

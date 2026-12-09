@@ -1,35 +1,54 @@
 (() => {
+  const REFRESH_STORAGE_KEY = "stocks_refresh_interval";
+
+  const searchInput = document.getElementById("stock-search-input");
   const stockSelect = document.getElementById("stock-select");
   const expirySelect = document.getElementById("stock-expiry-select");
   const spotInput = document.getElementById("stock-spot-input");
+  const spotHint = document.getElementById("stock-spot-hint");
   const resetSpotLink = document.getElementById("stock-reset-spot");
   const targetInput = document.getElementById("stock-target-input");
+  const targetHint = document.getElementById("stock-target-hint");
+  const resetTargetLink = document.getElementById("stock-reset-target");
   const defaultMoveInput = document.getElementById("stock-default-move");
   const maxStrikeInput = document.getElementById("stock-max-strike");
   const maxCostInput = document.getElementById("stock-max-cost");
   const beMinInput = document.getElementById("stock-be-min");
   const roiMinInput = document.getElementById("stock-roi-min");
+  const refreshSelect = document.getElementById("stock-refresh-select");
+  const sortSelect = document.getElementById("stock-sort-select");
+
   const applyBtn = document.getElementById("stock-apply-btn");
   const includePartialCheckbox = document.getElementById("stock-include-partial");
-  const quickSampleBtn = document.getElementById("stock-quick-sample-btn");
+  const showAllBtn = document.getElementById("stock-show-all-btn");
   const toggleEntryBtn = document.getElementById("stock-toggle-entry-btn");
+  const reloginLink = document.getElementById("stock-relogin-link");
   const entryPanel = document.getElementById("stock-entry-panel");
   const tbody = document.getElementById("stock-tbody");
   const alertBanner = document.getElementById("alert-banner");
   const marketBadge = document.getElementById("market-badge");
-  const metaFeed = document.getElementById("stock-meta-feed");
-  const metaUpdated = document.getElementById("stock-meta-updated");
+
+  const statusLine = document.getElementById("stock-status-line");
+  const throttledBadge = document.getElementById("stock-throttled-badge");
+  const delayedBadge = document.getElementById("stock-delayed-badge");
   const shortlistLine = document.getElementById("stock-shortlist-line");
   const spotNote = document.getElementById("stock-spot-note");
   const closedNote = document.getElementById("stock-closed-note");
   const classSummary = document.getElementById("stock-class-summary");
+
+  const pageSizeSelect = document.getElementById("stock-page-size");
+  const prevBtn = document.getElementById("stock-prev-btn");
+  const nextBtn = document.getElementById("stock-next-btn");
+  const pageInfo = document.getElementById("stock-page-info");
 
   const typeButtons = document.querySelectorAll("#stock-type-toggle .toggle-btn");
   const sideButtons = document.querySelectorAll("#stock-side-toggle .toggle-btn");
   const classChips = document.querySelectorAll("#stock-class-chips .chip");
 
   const manualForm = document.getElementById("stock-manual-form");
+  const manualSubmitBtn = document.getElementById("stock-manual-submit-btn");
   const csvForm = document.getElementById("stock-csv-form");
+  const csvSubmitBtn = document.getElementById("stock-csv-submit-btn");
   const csvFileInput = document.getElementById("stock-csv-file");
   const csvTextarea = document.getElementById("stock-csv-textarea");
   const sampleBtn = document.getElementById("stock-sample-btn");
@@ -37,12 +56,26 @@
 
   let selectedType = "ALL";
   let selectedSide = "BUY";
-  let selectedClass = "ALL";
+  let selectedClass = "QUALIFIED";
+  let currentPage = 1;
   let ws = null;
   let wsReconnectTimer = null;
   let debounceTimer = null;
   let lastSymbolsKey = "";
   let lastExpiriesKey = "";
+  let lastVisibleSentKey = "";
+
+  const savedRefresh = localStorage.getItem(REFRESH_STORAGE_KEY);
+  if (savedRefresh && ["1", "2", "5", "10"].includes(savedRefresh)) {
+    refreshSelect.value = savedRefresh;
+  } else {
+    refreshSelect.value = "1";
+  }
+
+  function getRefreshInterval() {
+    const val = Number(refreshSelect.value || "1");
+    return Number.isFinite(val) && val >= 1 ? val : 1;
+  }
 
   function showAlert(message, kind = "error") {
     alertBanner.textContent = message;
@@ -54,6 +87,18 @@
     alertBanner.className = "alert hidden";
   }
 
+  async function withBusy(btn, busyLabel, fn) {
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = busyLabel;
+    try {
+      await fn();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+
   function syncStockLockState() {
     const singleStock = Boolean(stockSelect.value && stockSelect.value !== "ALL");
     spotInput.disabled = !singleStock;
@@ -61,15 +106,19 @@
     if (!singleStock) {
       spotInput.value = "";
       targetInput.value = "";
-      spotInput.title = "Select a stock first";
-      targetInput.title = "Select a stock first";
-      spotInput.placeholder = "Select a stock first";
-      targetInput.placeholder = "Select a stock first";
+      spotInput.title = "Select one stock to use this";
+      targetInput.title = "Select one stock to use this";
+      spotInput.placeholder = "Select one stock to use this";
+      targetInput.placeholder = "Select one stock to use this";
+      spotHint.textContent = "Select one stock to use this";
+      targetHint.textContent = "Select one stock to use this";
     } else {
       spotInput.title = "Override spot price for selected stock";
       targetInput.title = "Optional target price for selected stock";
       spotInput.placeholder = "Use saved spot";
       targetInput.placeholder = "Optional target";
+      spotHint.textContent = "Applies to selected stock only";
+      targetHint.textContent = "Optional. Blank = use Default move % (CE up, PE down)";
     }
   }
 
@@ -117,7 +166,7 @@
     return newestIso;
   }
 
-  function buildQuery() {
+  function buildQuery(includeInterval = false) {
     const params = new URLSearchParams();
     const singleStock = Boolean(stockSelect.value && stockSelect.value !== "ALL");
     if (singleStock) {
@@ -125,6 +174,7 @@
       if (spotInput.value) params.set("spot_price", spotInput.value);
       if (targetInput.value) params.set("target_price", targetInput.value);
     }
+    if (searchInput.value.trim()) params.set("search", searchInput.value.trim());
     if (expirySelect.value) params.set("expiry", expirySelect.value);
     if (defaultMoveInput.value !== "") params.set("default_move_pct", defaultMoveInput.value);
     if (maxStrikeInput.value) params.set("max_strike", maxStrikeInput.value);
@@ -133,7 +183,11 @@
     if (roiMinInput.value !== "") params.set("roi_min", roiMinInput.value);
     params.set("option_type", selectedType);
     params.set("side", selectedSide);
+    params.set("sort", sortSelect.value || "classification");
+    params.set("page", String(currentPage));
+    params.set("page_size", String(pageSizeSelect.value || "50"));
     if (selectedClass !== "ALL") params.set("classification", selectedClass);
+    if (includeInterval) params.set("interval", String(getRefreshInterval()));
     return params.toString();
   }
 
@@ -200,6 +254,13 @@
     }
   }
 
+  function freshnessDotClass(ageSec) {
+    if (ageSec === null || ageSec === undefined) return "dot-grey";
+    if (ageSec < 3) return "dot-green";
+    if (ageSec < 15) return "dot-amber";
+    return "dot-grey";
+  }
+
   function setCellText(td, text, cls) {
     if (td.className !== cls) td.className = cls;
     if (td.textContent !== text) td.textContent = text;
@@ -214,14 +275,23 @@
     }
     const cells = tr.children;
 
-    // 0: Stock (XSS-safe textContent)
+    // 0: Freshness dot + Stock (XSS-safe textContent)
     cells[0].className = "";
+    let dot = cells[0].querySelector("span.fresh-dot");
     let strong = cells[0].querySelector("strong");
-    if (!strong) {
+    if (!dot || !strong) {
       cells[0].textContent = "";
+      dot = document.createElement("span");
       strong = document.createElement("strong");
+      cells[0].appendChild(dot);
       cells[0].appendChild(strong);
     }
+    const dotCls = `fresh-dot ${freshnessDotClass(row.price_age_seconds)}`;
+    if (dot.className !== dotCls) dot.className = dotCls;
+    dot.title =
+      row.price_age_seconds !== null && row.price_age_seconds !== undefined
+        ? `Age: ${row.price_age_seconds}s`
+        : "Age unknown";
     if (strong.textContent !== row.symbol) strong.textContent = row.symbol;
 
     // 1: Expiry
@@ -288,15 +358,31 @@
     }
   }
 
-  function renderTable(rows) {
-    const list = rows || [];
+  function emptyStateMessage(data) {
+    if (data.instruments_loading) {
+      return "Loading instruments...";
+    }
+    if (data.total_matching > 0) {
+      return `No contracts match your filters (${data.total_matching} hidden by filters)`;
+    }
+    if (!data.upstox_connected || data.needs_relogin) {
+      return "Upstox not connected, click Re-login (or use + Manual / CSV fallback)";
+    }
+    if (!data.market_open) {
+      return "Market closed, showing last saved data";
+    }
+    return "No contracts match your filters (0 hidden by filters)";
+  }
+
+  function renderTable(data) {
+    const list = data.rows || [];
     if (list.length === 0) {
       tbody.innerHTML = "";
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.colSpan = 10;
       td.className = "empty-cell";
-      td.textContent = "No matching stock option rows. Click '+ Manual / CSV' or Load Sample Stocks.";
+      td.textContent = emptyStateMessage(data);
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -335,11 +421,28 @@
     }
   }
 
+  function reportVisibleSymbols(rows) {
+    const syms = Array.from(new Set((rows || []).map((r) => r.symbol))).sort();
+    const key = syms.join(",");
+    if (key === lastVisibleSentKey) return;
+    lastVisibleSentKey = key;
+    fetch("/api/stocks/visible", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbols: syms }),
+    }).catch(() => {});
+  }
+
   function applyPayload(data) {
     marketBadge.textContent = data.market_label;
     marketBadge.className = `badge ${data.market_open ? "badge-open" : "badge-closed"}`;
     closedNote.classList.toggle("hidden", data.market_open);
-    metaFeed.textContent = "Saved data (manual/CSV)";
+    reloginLink.classList.toggle("hidden", !data.needs_relogin);
+    throttledBadge.classList.toggle("hidden", !data.throttled);
+
+    if (data.warning) {
+      showAlert(data.warning, "error");
+    }
 
     renderSymbols(data.symbols, data.selected_symbol);
     renderExpiries(data.expiries, data.selected_expiry);
@@ -347,22 +450,44 @@
     const counts = data.counts || {};
     classSummary.textContent = `${counts.QUALIFIED || 0} Qualified / ${counts.PARTIAL || 0} Partial / ${counts.REJECTED || 0} Rejected`;
 
-    const shownCount = (data.rows || []).length;
-    const totalMatching = data.total_matching ?? shownCount;
-    shortlistLine.textContent = `${shownCount} contracts shortlisted from ${totalMatching}`;
+    const shownTotal = data.total_rows ?? (data.rows || []).length;
+    const totalMatching = data.total_matching ?? shownTotal;
+    shortlistLine.textContent = `${shownTotal} contracts shortlisted from ${totalMatching}`;
 
     const newestIso = newestUpdatedAt(data.rows);
-    const formattedIst = fmtIST(newestIso);
-    metaUpdated.textContent = formattedIst;
-    spotNote.textContent = `Spot as of ${formattedIst}`;
+    const fetchIso = data.last_fetch_time || newestIso;
+    const fetchIst = fmtIST(fetchIso);
+    const spotIst = fmtIST(newestIso);
+    spotNote.textContent = `Spot as of ${spotIst}`;
 
-    renderTable(data.rows);
+    const hotSec = Math.round(data.hot_poll_seconds || 1);
+    const warmSec = Math.round(data.warm_sweep_seconds || 10);
+    statusLine.textContent = `Loaded ${data.stocks_loaded || 0} of ${data.stocks_total || 0} F&O stocks | Last fetch ${fetchIst} | Hot: ${data.hot_count || 0} stocks @${hotSec}s | Others @${warmSec}s`;
+
+    // Delayed badge if data is older than 3x poll_seconds
+    if (fetchIso) {
+      const ageSec = (Date.now() - new Date(fetchIso).getTime()) / 1000;
+      const threshold = 3 * (data.poll_seconds || getRefreshInterval());
+      delayedBadge.classList.toggle("hidden", !data.market_open || ageSec <= threshold);
+    } else {
+      delayedBadge.classList.add("hidden");
+    }
+
+    // Pagination controls
+    const totalPages = Math.max(1, Math.ceil(shownTotal / (data.page_size || 50)));
+    currentPage = Math.min(data.page || 1, totalPages);
+    pageInfo.textContent = `Page ${currentPage} of ${totalPages}`;
+    prevBtn.disabled = currentPage <= 1;
+    nextBtn.disabled = currentPage >= totalPages;
+
+    renderTable(data);
+    reportVisibleSymbols(data.rows);
   }
 
   async function loadStocks() {
     clearAlert();
     try {
-      const qs = buildQuery();
+      const qs = buildQuery(false);
       const resp = await fetch(`/api/stocks/options${qs ? "?" + qs : ""}`);
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
@@ -387,14 +512,11 @@
     }
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const qs = buildQuery();
+    const qs = buildQuery(true);
     const url = `${proto}//${window.location.host}/ws/stocks${qs ? "?" + qs : ""}`;
 
     try {
       ws = new WebSocket(url);
-      ws.onopen = () => {
-        metaFeed.textContent = "Saved data (manual/CSV)";
-      };
       ws.onmessage = (event) => {
         try {
           applyPayload(JSON.parse(event.data));
@@ -403,10 +525,10 @@
         }
       };
       ws.onclose = () => {
-        wsReconnectTimer = setTimeout(connectWebSocket, 5000);
+        wsReconnectTimer = setTimeout(connectWebSocket, 3000);
       };
     } catch {
-      metaFeed.textContent = "Saved data (manual/CSV)";
+      // Fallback to manual/REST
     }
   }
 
@@ -416,6 +538,7 @@
   }
 
   function scheduleAutoApply() {
+    currentPage = 1;
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(applyAndReconnect, 300);
   }
@@ -427,26 +550,68 @@
     });
   }
 
-  // Shortlist button: show QUALIFIED (or QUALIFIED,PARTIAL if Include PARTIAL is checked)
-  applyBtn.addEventListener("click", () => {
-    const nextCls = includePartialCheckbox.checked ? "QUALIFIED,PARTIAL" : "QUALIFIED";
-    setActiveClassChip(nextCls);
-    applyAndReconnect();
-  });
+  applyBtn.addEventListener("click", () =>
+    withBusy(applyBtn, "Shortlisting…", async () => {
+      currentPage = 1;
+      const nextCls = includePartialCheckbox.checked ? "QUALIFIED,PARTIAL" : "QUALIFIED";
+      setActiveClassChip(nextCls);
+      await applyAndReconnect();
+    })
+  );
+
+  showAllBtn.addEventListener("click", () =>
+    withBusy(showAllBtn, "Loading…", async () => {
+      currentPage = 1;
+      setActiveClassChip("ALL");
+      await applyAndReconnect();
+    })
+  );
 
   includePartialCheckbox.addEventListener("change", () => {
     if (selectedClass === "QUALIFIED" || selectedClass === "QUALIFIED,PARTIAL") {
+      currentPage = 1;
       setActiveClassChip(includePartialCheckbox.checked ? "QUALIFIED,PARTIAL" : "QUALIFIED");
       applyAndReconnect();
     }
   });
 
+  refreshSelect.addEventListener("change", () => {
+    localStorage.setItem(REFRESH_STORAGE_KEY, refreshSelect.value);
+    connectWebSocket();
+  });
+
+  sortSelect.addEventListener("change", () => {
+    currentPage = 1;
+    applyAndReconnect();
+  });
+
+  pageSizeSelect.addEventListener("change", () => {
+    currentPage = 1;
+    applyAndReconnect();
+  });
+
+  prevBtn.addEventListener("click", () => {
+    if (currentPage > 1) {
+      currentPage -= 1;
+      applyAndReconnect();
+    }
+  });
+
+  nextBtn.addEventListener("click", () => {
+    currentPage += 1;
+    applyAndReconnect();
+  });
+
   stockSelect.addEventListener("change", () => {
+    currentPage = 1;
     syncStockLockState();
     applyAndReconnect();
   });
 
-  expirySelect.addEventListener("change", applyAndReconnect);
+  expirySelect.addEventListener("change", () => {
+    currentPage = 1;
+    applyAndReconnect();
+  });
 
   resetSpotLink.addEventListener("click", (e) => {
     e.preventDefault();
@@ -454,24 +619,39 @@
     applyAndReconnect();
   });
 
-  [spotInput, targetInput, defaultMoveInput, maxStrikeInput, maxCostInput, beMinInput, roiMinInput].forEach(
-    (input) => {
-      input.addEventListener("input", scheduleAutoApply);
-      input.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-          e.preventDefault();
-          if (debounceTimer) clearTimeout(debounceTimer);
-          applyAndReconnect();
-        }
-      });
-    }
-  );
+  resetTargetLink.addEventListener("click", (e) => {
+    e.preventDefault();
+    targetInput.value = "";
+    applyAndReconnect();
+  });
+
+  [
+    searchInput,
+    spotInput,
+    targetInput,
+    defaultMoveInput,
+    maxStrikeInput,
+    maxCostInput,
+    beMinInput,
+    roiMinInput,
+  ].forEach((input) => {
+    input.addEventListener("input", scheduleAutoApply);
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        currentPage = 1;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        applyAndReconnect();
+      }
+    });
+  });
 
   typeButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
       typeButtons.forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       selectedType = btn.dataset.type;
+      currentPage = 1;
       applyAndReconnect();
     });
   });
@@ -487,6 +667,7 @@
 
   classChips.forEach((chip) => {
     chip.addEventListener("click", () => {
+      currentPage = 1;
       setActiveClassChip(chip.dataset.class);
       applyAndReconnect();
     });
@@ -499,18 +680,18 @@
   manualForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     clearAlert();
-    const fd = new FormData(manualForm);
-    const lotRaw = fd.get("lot_size");
-    const payload = {
-      symbol: fd.get("symbol"),
-      expiry: fd.get("expiry"),
-      strike: Number(fd.get("strike")),
-      option_type: fd.get("option_type"),
-      ltp: fd.get("ltp") ? Number(fd.get("ltp")) : null,
-      spot_price: fd.get("spot_price") ? Number(fd.get("spot_price")) : null,
-      lot_size: lotRaw ? Number(lotRaw) : null,
-    };
-    try {
+    await withBusy(manualSubmitBtn, "Saving…", async () => {
+      const fd = new FormData(manualForm);
+      const lotRaw = fd.get("lot_size");
+      const payload = {
+        symbol: fd.get("symbol"),
+        expiry: fd.get("expiry"),
+        strike: Number(fd.get("strike")),
+        option_type: fd.get("option_type"),
+        ltp: fd.get("ltp") ? Number(fd.get("ltp")) : null,
+        spot_price: fd.get("spot_price") ? Number(fd.get("spot_price")) : null,
+        lot_size: lotRaw ? Number(lotRaw) : null,
+      };
       const resp = await fetch("/api/stocks/manual", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -522,73 +703,62 @@
       }
       showAlert("Stock option row saved.", "info");
       await loadStocks();
-    } catch (err) {
-      showAlert(err.message);
-    }
+    }).catch((err) => showAlert(err.message));
   });
 
   csvForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     clearAlert();
-    const fd = new FormData();
-    if (csvFileInput.files && csvFileInput.files.length > 0) {
-      fd.append("file", csvFileInput.files[0]);
-    } else if (csvTextarea.value.trim()) {
-      fd.append("csv_text", csvTextarea.value.trim());
-    } else {
-      showAlert("Paste CSV text or choose a CSV file first.");
-      return;
-    }
-    try {
+    await withBusy(csvSubmitBtn, "Importing…", async () => {
+      const fd = new FormData();
+      if (csvFileInput.files && csvFileInput.files.length > 0) {
+        fd.append("file", csvFileInput.files[0]);
+      } else if (csvTextarea.value.trim()) {
+        fd.append("csv_text", csvTextarea.value.trim());
+      } else {
+        throw new Error("Paste CSV text or choose a CSV file first.");
+      }
       const resp = await fetch("/api/stocks/csv", { method: "POST", body: fd });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.detail?.message || data.detail || "CSV import failed.");
       showAlert(`Imported ${data.saved} stock row(s).`, "info");
       await loadStocks();
-    } catch (err) {
-      showAlert(err.message);
-    }
+    }).catch((err) => showAlert(err.message));
   });
 
   async function loadSampleStocks() {
     clearAlert();
-    const sample = [
-      { symbol: "RELIANCE", expiry: "2026-12-31", strike: 1400, option_type: "CE", ltp: 45, spot_price: 1280, lot_size: 500 },
-      { symbol: "RELIANCE", expiry: "2026-12-31", strike: 1300, option_type: "PE", ltp: 38, spot_price: 1280, lot_size: 500 },
-      { symbol: "TCS", expiry: "2026-12-31", strike: 4500, option_type: "CE", ltp: 80, spot_price: 4000, lot_size: 175 },
-      { symbol: "TCS", expiry: "2026-12-31", strike: 3900, option_type: "PE", ltp: 52, spot_price: 4000, lot_size: 175 },
-      { symbol: "HDFCBANK", expiry: "2026-12-31", strike: 1800, option_type: "CE", ltp: null, spot_price: 1750, lot_size: 550 },
-    ];
-    try {
+    await withBusy(sampleBtn, "Loading…", async () => {
+      const sample = [
+        { symbol: "RELIANCE", expiry: "2026-12-31", strike: 1400, option_type: "CE", ltp: 45, spot_price: 1280, lot_size: 500 },
+        { symbol: "RELIANCE", expiry: "2026-12-31", strike: 1300, option_type: "PE", ltp: 38, spot_price: 1280, lot_size: 500 },
+        { symbol: "TCS", expiry: "2026-12-31", strike: 4500, option_type: "CE", ltp: 80, spot_price: 4000, lot_size: 175 },
+        { symbol: "TCS", expiry: "2026-12-31", strike: 3900, option_type: "PE", ltp: 52, spot_price: 4000, lot_size: 175 },
+        { symbol: "HDFCBANK", expiry: "2026-12-31", strike: 1800, option_type: "CE", ltp: null, spot_price: 1750, lot_size: 550 },
+      ];
       const resp = await fetch("/api/stocks/manual", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(sample),
       });
       if (!resp.ok) throw new Error("Failed to load sample stocks.");
-      // Do not set a single hardcoded target for all stocks; let Default move % compute directional targets
       targetInput.value = "";
       showAlert("Sample stock options loaded.", "info");
       await applyAndReconnect();
-    } catch (err) {
-      showAlert(err.message);
-    }
+    }).catch((err) => showAlert(err.message));
   }
 
   sampleBtn.addEventListener("click", loadSampleStocks);
-  quickSampleBtn.addEventListener("click", loadSampleStocks);
 
-  clearBtn.addEventListener("click", async () => {
-    clearAlert();
-    try {
+  clearBtn.addEventListener("click", () =>
+    withBusy(clearBtn, "Clearing…", async () => {
+      clearAlert();
       const resp = await fetch("/api/stocks", { method: "DELETE" });
       if (!resp.ok) throw new Error("Failed to clear stock rows.");
       showAlert("Cleared stock rows.", "info");
       await loadStocks();
-    } catch (err) {
-      showAlert(err.message);
-    }
-  });
+    }).catch((err) => showAlert(err.message))
+  );
 
   syncStockLockState();
   loadStocks().then(connectWebSocket);

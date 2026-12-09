@@ -144,6 +144,7 @@ class StockOptionRowComputed(BaseModel):
     classification: str
     no_data_reason: Optional[str] = None
     target_used: Optional[float] = None
+    price_age_seconds: Optional[float] = None
 
     @field_serializer("updated_at")
     def serialize_updated_at(self, dt: datetime) -> str:
@@ -164,5 +165,24 @@ class StockOptionsResponse(BaseModel):
     expiries: list[str] = Field(default_factory=list)
     target_price: Optional[float]
     total_matching: int = 0
+    total_rows: int = 0
+    page: int = 1
+    page_size: int = 50
+    stocks_loaded: int = 0
+    stocks_total: int = 0
+    hot_count: int = 0
+    hot_poll_seconds: float = 1.0
+    warm_sweep_seconds: float = 10.0
+    last_fetch_time: Optional[str] = None
+    poll_seconds: float = 1.0
+    throttled: bool = False
+    upstox_connected: bool = False
+    needs_relogin: bool = False
+    instruments_loading: bool = False
+    warning: Optional[str] = None
     counts: dict[str, int] = Field(default_factory=dict)
     rows: list[StockOptionRowComputed]
+
+
+class VisibleStocksIn(BaseModel):
+    symbols: list[str] = Field(default_factory=list)

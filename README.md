@@ -55,6 +55,10 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    - `ROI_MIN_PCT=6` (minimum ROI % at Target Nifty for `QUALIFIED`)
    - `DEFAULT_MOVE_PCT=15` (directional default % move on `/stocks` when Target Price is blank: CE up, PE down)
    - `POLL_SECONDS=1` (shared background Upstox poll interval in seconds; never overlaps or multiplies across browser tabs)
+   - `HOT_POLL_SECONDS=1` (poll interval for visible/selected/qualified F&O stocks on `/stocks`)
+   - `WARM_SWEEP_SECONDS=10` (target full sweep time for all other NSE F&O stocks)
+   - `STOCK_ATM_WINDOW=10` (number of strikes above and below ATM fetched per stock)
+   - `MAX_CALLS_PER_30MIN=1500` (30-minute call budget; auto-throttles HOT tier when approached)
    - `UPSTOX_API_KEY=...`
    - `UPSTOX_API_SECRET=...`
    - `UPSTOX_REDIRECT_URI=http://127.0.0.1:8000/auth/callback`

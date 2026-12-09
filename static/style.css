@@ -494,3 +494,38 @@ textarea {
   color: #94a3b8;
 }
 
+.fresh-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 0.4rem;
+  vertical-align: middle;
+}
+
+.dot-green {
+  background: #4ade80;
+}
+
+.dot-amber {
+  background: #fbbf24;
+}
+
+.dot-grey {
+  background: #64748b;
+}
+
+.pager-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
