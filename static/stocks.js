@@ -17,6 +17,10 @@
   const roiMinInput = document.getElementById("stock-roi-min");
   const refreshSelect = document.getElementById("stock-refresh-select");
   const sortSelect = document.getElementById("stock-sort-select");
+  const sellScenarioSelect = document.getElementById("stock-sell-scenario-select");
+  const sellScenarioNote = document.getElementById("stock-sell-scenario-note");
+  const thRoi = document.getElementById("stock-th-roi");
+  const thMargin = document.getElementById("stock-th-margin");
 
   const applyBtn = document.getElementById("stock-apply-btn");
   const includePartialCheckbox = document.getElementById("stock-include-partial");
@@ -183,6 +187,7 @@
     if (roiMinInput.value !== "") params.set("roi_min", roiMinInput.value);
     params.set("option_type", selectedType);
     params.set("side", selectedSide);
+    if (sellScenarioSelect) params.set("sell_scenario", sellScenarioSelect.value || "flat");
     params.set("sort", sortSelect.value || "classification");
     params.set("page", String(currentPage));
     params.set("page_size", String(pageSizeSelect.value || "50"));
@@ -322,14 +327,19 @@
       row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 1) + "%" : "—",
       roiClass
     );
-    // 8: Margin
+    // 8: Margin + tooltip
     let marginText = "—";
     if (row.margin !== null && row.margin !== undefined) {
       marginText = "₹" + fmtNum(row.margin, 2);
     } else if (selectedSide === "SELL") {
-      marginText = "Needs Upstox margin";
+      marginText =
+        row.no_data_reason === "margin pending"
+          ? "Fetching margin..."
+          : `Needs Upstox margin (${row.no_data_reason || "unavailable"})`;
     }
     setCellText(cells[8], marginText, "num");
+    const marginTip = `Margin source: ${row.margin_source || "unavailable"}`;
+    if (cells[8].title !== marginTip) cells[8].title = marginTip;
 
     // 9: Class + optional no_data_reason (XSS-safe)
     cells[9].className = "";
@@ -439,6 +449,15 @@
     closedNote.classList.toggle("hidden", data.market_open);
     reloginLink.classList.toggle("hidden", !data.needs_relogin);
     throttledBadge.classList.toggle("hidden", !data.throttled);
+
+    const isSell = (data.side || selectedSide) === "SELL";
+    if (thRoi) thRoi.textContent = isSell ? "ROI % (on margin)" : "ROI %";
+    if (thMargin) thMargin.textContent = isSell ? "Margin (blocked)" : "Margin";
+    if (sellScenarioNote) {
+      sellScenarioNote.classList.toggle("hidden", !isSell);
+      const scenLabel = (data.sell_scenario || "flat") === "adverse" ? "Adverse move" : "Stays flat";
+      sellScenarioNote.textContent = `SELL scenario: ${scenLabel}`;
+    }
 
     if (data.warning) {
       showAlert(data.warning, "error");
@@ -584,6 +603,13 @@
     currentPage = 1;
     applyAndReconnect();
   });
+
+  if (sellScenarioSelect) {
+    sellScenarioSelect.addEventListener("change", () => {
+      currentPage = 1;
+      applyAndReconnect();
+    });
+  }
 
   pageSizeSelect.addEventListener("change", () => {
     currentPage = 1;

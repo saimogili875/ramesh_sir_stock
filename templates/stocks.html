@@ -104,6 +104,14 @@
       </div>
     </div>
 
+    <label class="field" id="stock-sell-scenario-wrap">
+      <span>SELL scenario</span>
+      <select id="stock-sell-scenario-select">
+        <option value="flat" {{ 'selected' if default_sell_scenario == 'flat' else '' }}>Stays flat</option>
+        <option value="adverse" {{ 'selected' if default_sell_scenario == 'adverse' else '' }}>Adverse move</option>
+      </select>
+    </label>
+
     <div class="controls-actions" style="align-items:center;">
       <button id="stock-apply-btn" class="btn btn-primary" type="button">Shortlist</button>
       <label class="small-text" style="display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;">
@@ -120,6 +128,7 @@
     <span id="stock-status-line">Loaded 0 of 0 F&amp;O stocks | Last fetch — | Hot: 0 stocks @{{ hot_poll_seconds|int }}s | Others @{{ warm_sweep_seconds|int }}s</span>
     <span id="stock-throttled-badge" class="badge badge-closed hidden">Throttled</span>
     <span id="stock-delayed-badge" class="badge badge-closed hidden">Update delayed</span>
+    <span id="stock-sell-scenario-note" class="muted hidden">SELL scenario: Stays flat</span>
     <span id="stock-shortlist-line" class="summary-bar">0 contracts shortlisted from 0</span>
     <span id="stock-closed-note" class="muted hidden">Market closed, showing last saved data</span>
   </div>
@@ -215,8 +224,8 @@
           <th class="num">LTP</th>
           <th class="num">BE</th>
           <th class="num">BE %</th>
-          <th class="num">ROI %</th>
-          <th class="num">Margin</th>
+          <th id="stock-th-roi" class="num">ROI %</th>
+          <th id="stock-th-margin" class="num">Margin</th>
           <th>Class</th>
         </tr>
       </thead>

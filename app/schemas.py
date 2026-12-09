@@ -15,6 +15,7 @@ class OptionRowIn(BaseModel):
     ltp: Optional[float] = Field(default=None, ge=0)
     oi: Optional[int] = Field(default=None, ge=0)
     nifty_spot: Optional[float] = Field(default=None, gt=0)
+    instrument_key: Optional[str] = Field(default=None, max_length=64)
 
     @field_validator("option_type", mode="before")
     @classmethod
@@ -46,7 +47,10 @@ class OptionRowComputed(BaseModel):
     time_value: Optional[float]
     be_pct: Optional[float] = None
     margin: Optional[float] = None
+    margin_source: str = "unavailable"
     classification: str = "NO DATA"
+    no_data_reason: Optional[str] = None
+    instrument_key: Optional[str] = None
     moneyness: Optional[str] = None
     is_atm: bool = False
 
@@ -58,6 +62,7 @@ class OptionsResponse(BaseModel):
     be_min: float = 10.0
     roi_min: float = 6.0
     side: str = "BUY"
+    sell_scenario: str = "flat"
     nifty_spot: Optional[float]
     atm_strike: Optional[float]
     target_nifty: Optional[float]
@@ -114,6 +119,7 @@ class StockOptionRowIn(BaseModel):
     ltp: Optional[float] = Field(default=None, ge=0)
     spot_price: Optional[float] = Field(default=None, gt=0)
     lot_size: Optional[int] = Field(default=None, ge=1)
+    instrument_key: Optional[str] = Field(default=None, max_length=64)
 
     @field_validator("symbol", "option_type", mode="before")
     @classmethod
@@ -141,10 +147,12 @@ class StockOptionRowComputed(BaseModel):
     be_pct: Optional[float]
     roi_pct: Optional[float]
     margin: Optional[float]
+    margin_source: str = "unavailable"
     classification: str
     no_data_reason: Optional[str] = None
     target_used: Optional[float] = None
     price_age_seconds: Optional[float] = None
+    instrument_key: Optional[str] = None
 
     @field_serializer("updated_at")
     def serialize_updated_at(self, dt: datetime) -> str:
@@ -159,6 +167,7 @@ class StockOptionsResponse(BaseModel):
     roi_min: float = 6.0
     default_move_pct: float = 15.0
     side: str = "BUY"
+    sell_scenario: str = "flat"
     selected_symbol: Optional[str]
     symbols: list[str]
     selected_expiry: Optional[str] = None

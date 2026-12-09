@@ -111,6 +111,7 @@ def client():
 
     # Reset shared stock_poller state between tests
     stock_poller.universe = parse_nse_instruments([], today_ist="2026-12-01")
+    stock_poller.active_expiry = None
     stock_poller.visible_symbols = set()
     stock_poller.selected_symbols = set()
     stock_poller.qualified_symbols = set()

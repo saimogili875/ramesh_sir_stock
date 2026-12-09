@@ -54,6 +54,7 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    - `BE_MIN_PCT=10` (minimum Break-Even distance % for `QUALIFIED`)
    - `ROI_MIN_PCT=6` (minimum ROI % at Target Nifty for `QUALIFIED`)
    - `DEFAULT_MOVE_PCT=15` (directional default % move on `/stocks` when Target Price is blank: CE up, PE down)
+   - `SELL_SCENARIO=flat` (default SELL target scenario when Target Price is blank: `flat` = stays flat at spot, `adverse` = CE up / PE down by `DEFAULT_MOVE_PCT`)
    - `POLL_SECONDS=1` (shared background Upstox poll interval in seconds; never overlaps or multiplies across browser tabs)
    - `HOT_POLL_SECONDS=1` (poll interval for visible/selected/qualified F&O stocks on `/stocks`)
    - `WARM_SWEEP_SECONDS=10` (target full sweep time for all other NSE F&O stocks)

@@ -14,6 +14,8 @@ from app.calc import (
     payoff_curve,
     profit_at_target,
     roi_percent,
+    seller_profit_per_share,
+    seller_roi_pct,
     time_value,
     value_at_target,
 )
@@ -153,4 +155,33 @@ def test_margin_required_buy_and_sell():
     assert margin_required("SELL", 127.0, lot_size=65, span_margin=None) is None
     with pytest.raises(ValueError):
         margin_required("HOLD", 127.0)
+
+
+def test_seller_roi_and_profit_ce_and_pe():
+    # OTM CE seller keeps full premium: 127 * 65 / 130000 * 100 = 6.35%
+    assert seller_profit_per_share(127.0, 0.0) == 127.0
+    assert seller_roi_pct(127.0, 0.0, lot_size=65, margin=130000.0) == 6.35
+
+    # ITM PE seller with intrinsic value 200 and LTP 68.30 -> loss (68.30 - 200) = -131.70/share
+    assert seller_profit_per_share(68.30, 200.0) == -131.70
+    assert seller_roi_pct(68.30, 200.0, lot_size=65, margin=130000.0) == pytest.approx(-6.59, abs=0.01)
+
+    # Missing or zero margin -> None
+    assert seller_roi_pct(127.0, 0.0, lot_size=65, margin=None) is None
+    assert seller_roi_pct(127.0, 0.0, lot_size=65, margin=0.0) is None
+
+    # compute_option_metrics in SELL mode vs BUY regression
+    sell_m = compute_option_metrics(
+        "CE", 25800, 127.0, nifty_spot=25800, target_nifty=25800, lot_size=65, side="SELL", span_margin=130000.0
+    )
+    assert sell_m["roi_pct"] == 6.35
+    assert sell_m["profit"] == 8255.0
+
+    buy_m = compute_option_metrics(
+        "CE", 25800, 127.0, nifty_spot=25800, target_nifty=26100, lot_size=65, side="BUY"
+    )
+    assert buy_m["roi_pct"] == pytest.approx(136.2, abs=0.05)
+
+    # SELL with margin None -> NO DATA, never REJECTED
+    assert classify_option(0.5, None, be_min=10.0, roi_min=6.0, side="SELL", margin=None) == "NO DATA"
 

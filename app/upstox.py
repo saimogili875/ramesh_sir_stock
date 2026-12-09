@@ -28,7 +28,17 @@ UPSTOX_LTP_URL = "https://api.upstox.com/v2/market-quote/ltp"
 
 _MARGIN_CACHE_TTL = 60.0
 _MARGIN_CACHE: dict[tuple[str, int], tuple[float, Optional[float]]] = {}
+_MARGIN_BACKOFF_SECONDS = 0.0
+_MARGIN_BACKOFF_UNTIL = 0.0
 _CALL_TIMESTAMPS: deque[float] = deque()
+
+
+def reset_margin_cache() -> None:
+    """Clear margin cache and 429 backoff state (useful for tests)."""
+    global _MARGIN_BACKOFF_SECONDS, _MARGIN_BACKOFF_UNTIL
+    _MARGIN_CACHE.clear()
+    _MARGIN_BACKOFF_SECONDS = 0.0
+    _MARGIN_BACKOFF_UNTIL = 0.0
 
 
 def record_upstox_call() -> None:
@@ -343,6 +353,7 @@ def parse_upstox_option_chain(
             market_data = leg.get("market_data") or {}
             raw_ltp = market_data.get("ltp")
             raw_oi = market_data.get("oi")
+            raw_key = leg.get("instrument_key")
             items.append(
                 OptionRowIn(
                     expiry=str(expiry),
@@ -351,6 +362,7 @@ def parse_upstox_option_chain(
                     ltp=float(raw_ltp) if raw_ltp is not None else None,
                     oi=int(float(raw_oi)) if raw_oi is not None else None,
                     nifty_spot=spot,
+                    instrument_key=str(raw_key) if raw_key else None,
                 )
             )
 
@@ -438,18 +450,52 @@ async def fetch_ltp_batch(
             await http.aclose()
 
 
-async def fetch_sell_margin(
+def _extract_item_margin(entry: dict[str, Any]) -> Optional[float]:
+    total = entry.get("total_margin")
+    if total is not None:
+        return round(float(total), 2)
+    span = entry.get("span_margin")
+    exposure = entry.get("exposure_margin")
+    if span is not None or exposure is not None:
+        return round(float(span or 0.0) + float(exposure or 0.0), 2)
+    return None
+
+
+async def fetch_sell_margins(
     access_token: str,
-    instrument_key: str,
-    quantity: int,
+    items: list[tuple[str, int]],
     client: Optional[httpx.AsyncClient] = None,
-) -> Optional[float]:
-    """Fetch SELL margin from Upstox margin API with 60s cache; returns None on failure."""
-    cache_key = (instrument_key, quantity)
+) -> dict[str, Optional[float]]:
+    """Fetch SELL margin for (instrument_key, quantity) pairs in batches <= 20 with 60s cache.
+
+    Never raises: returns None for any key whose margin cannot be fetched.
+    """
+    global _MARGIN_BACKOFF_SECONDS, _MARGIN_BACKOFF_UNTIL
+
+    results: dict[str, Optional[float]] = {}
+    if not items:
+        return results
+
     now = time.monotonic()
-    cached = _MARGIN_CACHE.get(cache_key)
-    if cached is not None and (now - cached[0]) < _MARGIN_CACHE_TTL:
-        return cached[1]
+    uncached: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for inst_key, qty in items:
+        if not inst_key or qty <= 0 or inst_key in seen:
+            continue
+        seen.add(inst_key)
+        cached = _MARGIN_CACHE.get((inst_key, qty))
+        if cached is not None and (now - cached[0]) < _MARGIN_CACHE_TTL:
+            results[inst_key] = cached[1]
+        else:
+            uncached.append((inst_key, qty))
+
+    if not uncached:
+        return results
+
+    if now < _MARGIN_BACKOFF_UNTIL:
+        for inst_key, _ in uncached:
+            results[inst_key] = None
+        return results
 
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=8.0)
@@ -459,31 +505,79 @@ async def fetch_sell_margin(
             "Content-Type": "application/json",
             "Authorization": f"Bearer {access_token}",
         }
-        payload = {
-            "instruments": [
-                {
-                    "instrument_key": instrument_key,
-                    "quantity": quantity,
-                    "transaction_type": "SELL",
-                    "product": "D",
-                }
-            ]
-        }
-        resp = await http.post(UPSTOX_MARGIN_URL, json=payload, headers=headers)
-        if resp.status_code >= 400:
-            _MARGIN_CACHE[cache_key] = (now, None)
-            return None
-        data = resp.json().get("data") or {}
-        margin = data.get("final_margin") or data.get("required_margin")
-        result = round(float(margin), 2) if margin is not None else None
-        _MARGIN_CACHE[cache_key] = (now, result)
-        return result
-    except Exception:
-        _MARGIN_CACHE[cache_key] = (now, None)
-        return None
+        for i in range(0, len(uncached), 20):
+            batch = uncached[i : i + 20]
+            payload = {
+                "instruments": [
+                    {
+                        "instrument_key": inst_key,
+                        "quantity": qty,
+                        "transaction_type": "SELL",
+                        "product": "D",
+                    }
+                    for inst_key, qty in batch
+                ]
+            }
+            try:
+                record_upstox_call()
+                resp = await http.post(UPSTOX_MARGIN_URL, json=payload, headers=headers)
+                req_now = time.monotonic()
+                if resp.status_code == 429:
+                    _MARGIN_BACKOFF_SECONDS = min(
+                        max(_MARGIN_BACKOFF_SECONDS * 2, 2.0),
+                        10.0,
+                    )
+                    _MARGIN_BACKOFF_UNTIL = req_now + _MARGIN_BACKOFF_SECONDS
+                    for inst_key, _ in batch:
+                        results[inst_key] = None
+                    continue
+                if resp.status_code >= 400:
+                    for inst_key, qty in batch:
+                        _MARGIN_CACHE[(inst_key, qty)] = (req_now, None)
+                        results[inst_key] = None
+                    continue
+
+                _MARGIN_BACKOFF_SECONDS = 0.0
+                _MARGIN_BACKOFF_UNTIL = 0.0
+                data = resp.json().get("data") or {}
+                margins_list = data.get("margins") or []
+                if isinstance(margins_list, list) and len(margins_list) == len(batch):
+                    for (inst_key, qty), m_entry in zip(batch, margins_list):
+                        val = _extract_item_margin(m_entry) if isinstance(m_entry, dict) else None
+                        _MARGIN_CACHE[(inst_key, qty)] = (req_now, val)
+                        results[inst_key] = val
+                elif len(batch) == 1:
+                    raw = data.get("final_margin")
+                    if raw is None:
+                        raw = data.get("required_margin")
+                    val = round(float(raw), 2) if raw is not None else None
+                    inst_key, qty = batch[0]
+                    _MARGIN_CACHE[(inst_key, qty)] = (req_now, val)
+                    results[inst_key] = val
+                else:
+                    for inst_key, qty in batch:
+                        _MARGIN_CACHE[(inst_key, qty)] = (req_now, None)
+                        results[inst_key] = None
+            except Exception:
+                req_now = time.monotonic()
+                for inst_key, _ in batch:
+                    results[inst_key] = None
+                _ = req_now
+        return results
     finally:
         if owns_client:
             await http.aclose()
+
+
+async def fetch_sell_margin(
+    access_token: str,
+    instrument_key: str,
+    quantity: int,
+    client: Optional[httpx.AsyncClient] = None,
+) -> Optional[float]:
+    """Fetch SELL margin for a single instrument; returns None on failure."""
+    res = await fetch_sell_margins(access_token, [(instrument_key, quantity)], client=client)
+    return res.get(instrument_key)
 
 
 async def fetch_ltp_batch(

@@ -30,6 +30,7 @@ class OptionRow(Base):
     ltp: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     oi: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     nifty_spot: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    instrument_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     source: Mapped[str] = mapped_column(String(24), default="manual")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
@@ -80,6 +81,7 @@ class StockOptionRow(Base):
     ltp: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     spot_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     lot_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    instrument_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     source: Mapped[str] = mapped_column(String(24), default="manual")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 

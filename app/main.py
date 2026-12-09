@@ -6,6 +6,7 @@ import asyncio
 import csv
 import io
 import math
+import os
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -67,6 +68,7 @@ from app.upstox import (
     exchange_code_for_token,
     fetch_ltp_batch,
     fetch_option_chain,
+    fetch_sell_margins,
     get_token_status,
     get_upstox_call_stats,
     record_upstox_call,
@@ -216,6 +218,7 @@ async def poll_stocks_once(db: Session) -> None:
                             ltp=ltp,
                             spot_price=symbol_spots.get(c.symbol),
                             lot_size=c.lot_size,
+                            instrument_key=c.instrument_key,
                         )
                     )
                 if upsert_items:
@@ -294,6 +297,8 @@ async def poll_upstox_once(db: Session) -> None:
 
 
 async def _refresh_instruments_loop() -> None:
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return
     cache_path = BASE_DIR / settings.instruments_cache_path
     while True:
         stock_poller.instruments_loading = True
@@ -390,6 +395,7 @@ def upsert_option_rows(
                     ltp=item.ltp,
                     oi=item.oi,
                     nifty_spot=item.nifty_spot,
+                    instrument_key=item.instrument_key,
                     source=source,
                     updated_at=now,
                 )
@@ -399,6 +405,8 @@ def upsert_option_rows(
             existing.oi = item.oi
             if item.nifty_spot is not None:
                 existing.nifty_spot = item.nifty_spot
+            if item.instrument_key is not None:
+                existing.instrument_key = item.instrument_key
             existing.source = source
             existing.updated_at = now
         count += 1
@@ -445,6 +453,8 @@ def dashboard_page(request: Request):
             "default_lot_size": settings.lot_size,
             "default_be_min": settings.be_min_pct,
             "default_roi_min": settings.roi_min_pct,
+            "default_move_pct": settings.default_move_pct,
+            "default_sell_scenario": settings.sell_scenario,
             "market_open": is_market_open(),
             "market_label": market_status_label(),
         },
@@ -490,6 +500,7 @@ def stocks_page(request: Request):
             "default_be_min": settings.be_min_pct,
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
+            "default_sell_scenario": settings.sell_scenario,
             "hot_poll_seconds": settings.hot_poll_seconds,
             "warm_sweep_seconds": settings.warm_sweep_seconds,
             "market_open": is_market_open(),
@@ -530,6 +541,27 @@ _CLASSIFICATION_RANK = {
 }
 
 
+def _normalize_sell_scenario(sell_scenario: Optional[str]) -> str:
+    val = (sell_scenario or settings.sell_scenario or "flat").strip().lower()
+    return val if val in ("flat", "adverse") else "flat"
+
+
+async def _resolve_sell_margins_for_items(
+    token: Optional[str],
+    needs_relogin: bool,
+    items: list[tuple[str, int]],
+) -> tuple[dict[str, Optional[float]], Optional[str]]:
+    """Fetch SELL margins on demand only when market is open and token is valid."""
+    if not is_market_open():
+        return {}, "Market closed"
+    if not token or needs_relogin:
+        return {}, "Upstox not connected"
+    if not items:
+        return {}, "Margin API failed"
+    margins = await fetch_sell_margins(token, items)
+    return margins, None
+
+
 def _build_options_response(
     db: Session,
     expiry: Optional[str] = None,
@@ -540,10 +572,15 @@ def _build_options_response(
     roi_min: float = settings.roi_min_pct,
     classification: Optional[str] = None,
     side: str = "BUY",
+    sell_scenario: str = settings.sell_scenario,
+    default_move_pct: float = settings.default_move_pct,
+    span_margins: Optional[dict[str, Optional[float]]] = None,
+    margin_reason: Optional[str] = None,
 ) -> OptionsResponse:
     norm_side = side.strip().upper()
     if norm_side not in ("BUY", "SELL"):
         raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'.")
+    norm_scenario = _normalize_sell_scenario(sell_scenario)
 
     expiries = list(
         db.execute(select(OptionRow.expiry).distinct().order_by(OptionRow.expiry)).scalars()
@@ -567,24 +604,61 @@ def _build_options_response(
                 effective_spot = r.nifty_spot
                 break
 
-    effective_target = target_nifty
     atm_strike = _determine_atm_strike([r.strike for r in rows_db], effective_spot)
+    margins_map = span_margins or {}
 
     counts = {"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0}
     computed_rows: list[OptionRowComputed] = []
 
     for r in rows_db:
+        if target_nifty is not None:
+            row_target: Optional[float] = target_nifty
+        elif norm_side == "SELL" and effective_spot is not None:
+            if norm_scenario == "flat":
+                row_target = effective_spot
+            else:
+                factor = 1.0 + (default_move_pct / 100.0) if r.option_type == "CE" else 1.0 - (default_move_pct / 100.0)
+                row_target = round(effective_spot * factor, 2)
+        else:
+            row_target = None
+
+        raw_span = margins_map.get(r.instrument_key) if r.instrument_key else None
+        margin = margin_required(norm_side, r.ltp, lot_size=lot_size, span_margin=raw_span)
+        if norm_side == "BUY":
+            margin_source = "premium" if margin is not None else "unavailable"
+        else:
+            margin_source = "upstox" if margin is not None else "unavailable"
+
         metrics = compute_option_metrics(
             option_type=r.option_type,
             strike=r.strike,
             ltp=r.ltp,
             nifty_spot=effective_spot,
-            target_nifty=effective_target,
+            target_nifty=row_target,
             lot_size=lot_size,
+            side=norm_side,
+            span_margin=margin,
         )
         b_pct = break_even_pct(metrics["break_even"], effective_spot)
-        cls = classify_option(b_pct, metrics["roi_pct"], be_min=be_min, roi_min=roi_min)
-        margin = margin_required(norm_side, r.ltp, lot_size=lot_size)
+        cls = classify_option(
+            b_pct,
+            metrics["roi_pct"],
+            be_min=be_min,
+            roi_min=roi_min,
+            side=norm_side,
+            margin=margin,
+        )
+        no_data_reason: Optional[str] = None
+        if cls == "NO DATA":
+            if norm_side == "SELL" and margin is None:
+                no_data_reason = "margin pending" if margin_reason is None else margin_reason
+            elif r.ltp is None:
+                no_data_reason = "LTP missing"
+            elif effective_spot is None:
+                no_data_reason = "spot missing"
+            elif row_target is None:
+                no_data_reason = "target missing"
+
         counts[cls] = counts.get(cls, 0) + 1
 
         computed_rows.append(
@@ -607,7 +681,10 @@ def _build_options_response(
                 time_value=metrics["time_value"],
                 be_pct=b_pct,
                 margin=margin,
+                margin_source=margin_source,
                 classification=cls,
+                no_data_reason=no_data_reason,
+                instrument_key=r.instrument_key,
                 moneyness=_moneyness(r.option_type, r.strike, atm_strike),
                 is_atm=(atm_strike is not None and r.strike == atm_strike),
             )
@@ -629,9 +706,10 @@ def _build_options_response(
         be_min=be_min,
         roi_min=roi_min,
         side=norm_side,
+        sell_scenario=norm_scenario,
         nifty_spot=effective_spot,
         atm_strike=atm_strike,
-        target_nifty=effective_target,
+        target_nifty=target_nifty,
         selected_expiry=selected_expiry,
         expiries=expiries,
         last_fetch_time=poller.last_fetch_time,
@@ -641,18 +719,46 @@ def _build_options_response(
     )
 
 
-@app.get("/api/options", response_model=OptionsResponse)
-def get_options(
-    expiry: Optional[str] = Query(default=None),
-    target_nifty: Optional[float] = Query(default=None, gt=0),
-    nifty_spot: Optional[float] = Query(default=None, gt=0),
-    lot_size: int = Query(default=settings.lot_size, gt=0),
-    be_min: float = Query(default=settings.be_min_pct, ge=0),
-    roi_min: float = Query(default=settings.roi_min_pct),
-    classification: Optional[str] = Query(default=None),
-    side: str = Query(default="BUY"),
-    db: Session = Depends(get_db),
-):
+async def _build_options_response_with_margins(
+    db: Session,
+    expiry: Optional[str] = None,
+    target_nifty: Optional[float] = None,
+    nifty_spot: Optional[float] = None,
+    lot_size: int = settings.lot_size,
+    be_min: float = settings.be_min_pct,
+    roi_min: float = settings.roi_min_pct,
+    classification: Optional[str] = None,
+    side: str = "BUY",
+    sell_scenario: str = settings.sell_scenario,
+    default_move_pct: float = settings.default_move_pct,
+) -> OptionsResponse:
+    norm_side = side.strip().upper()
+    span_margins: dict[str, Optional[float]] = {}
+    margin_reason: Optional[str] = None
+
+    if norm_side == "SELL":
+        # Read only instrument_keys for the selected expiry, then fetch margins outside DB query
+        preview = _build_options_response(
+            db=db,
+            expiry=expiry,
+            target_nifty=target_nifty,
+            nifty_spot=nifty_spot,
+            lot_size=lot_size,
+            be_min=be_min,
+            roi_min=roi_min,
+            classification=classification,
+            side=side,
+            sell_scenario=sell_scenario,
+            default_move_pct=default_move_pct,
+        )
+        items = [(r.instrument_key, lot_size) for r in preview.rows if r.instrument_key]
+        status = get_token_status(db)
+        span_margins, margin_reason = await _resolve_sell_margins_for_items(
+            status["token"], status["needs_relogin"], items
+        )
+        if not span_margins and margin_reason is None and items:
+            margin_reason = "Margin API failed"
+
     return _build_options_response(
         db=db,
         expiry=expiry,
@@ -663,6 +769,39 @@ def get_options(
         roi_min=roi_min,
         classification=classification,
         side=side,
+        sell_scenario=sell_scenario,
+        default_move_pct=default_move_pct,
+        span_margins=span_margins,
+        margin_reason=margin_reason,
+    )
+
+
+@app.get("/api/options", response_model=OptionsResponse)
+async def get_options(
+    expiry: Optional[str] = Query(default=None),
+    target_nifty: Optional[float] = Query(default=None, gt=0),
+    nifty_spot: Optional[float] = Query(default=None, gt=0),
+    lot_size: int = Query(default=settings.lot_size, gt=0),
+    be_min: float = Query(default=settings.be_min_pct, ge=0),
+    roi_min: float = Query(default=settings.roi_min_pct),
+    classification: Optional[str] = Query(default=None),
+    side: str = Query(default="BUY"),
+    sell_scenario: str = Query(default=settings.sell_scenario),
+    default_move_pct: float = Query(default=settings.default_move_pct, ge=0),
+    db: Session = Depends(get_db),
+):
+    return await _build_options_response_with_margins(
+        db=db,
+        expiry=expiry,
+        target_nifty=target_nifty,
+        nifty_spot=nifty_spot,
+        lot_size=lot_size,
+        be_min=be_min,
+        roi_min=roi_min,
+        classification=classification,
+        side=side,
+        sell_scenario=sell_scenario,
+        default_move_pct=default_move_pct,
     )
 
 
@@ -977,6 +1116,8 @@ async def ws_options(
     roi_min: float = Query(default=settings.roi_min_pct),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
+    sell_scenario: str = Query(default=settings.sell_scenario),
+    default_move_pct: float = Query(default=settings.default_move_pct),
     interval: int = Query(default=1, ge=1, le=60),
     db: Session = Depends(get_db),
 ):
@@ -994,7 +1135,7 @@ async def ws_options(
         while True:
             db.expire_all()
             status = get_token_status(db)
-            payload = _build_options_response(
+            resp_obj = await _build_options_response_with_margins(
                 db=db,
                 expiry=current_expiry,
                 target_nifty=current_target,
@@ -1004,7 +1145,10 @@ async def ws_options(
                 roi_min=current_roi_min,
                 classification=current_cls,
                 side=current_side,
-            ).model_dump(mode="json")
+                sell_scenario=sell_scenario,
+                default_move_pct=default_move_pct,
+            )
+            payload = resp_obj.model_dump(mode="json")
             payload["warning"] = poller.last_warning
             payload["needs_relogin"] = poller.needs_relogin or status["needs_relogin"]
             payload["upstox_connected"] = bool(status["token"]) and not payload["needs_relogin"]
@@ -1037,6 +1181,7 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
                     ltp=item.ltp,
                     spot_price=item.spot_price,
                     lot_size=item.lot_size,
+                    instrument_key=item.instrument_key,
                     source=source,
                     updated_at=now,
                 )
@@ -1048,6 +1193,8 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
                 existing.spot_price = item.spot_price
             if item.lot_size is not None:
                 existing.lot_size = item.lot_size
+            if item.instrument_key is not None:
+                existing.instrument_key = item.instrument_key
             existing.source = source
             existing.updated_at = now
         count += 1
@@ -1069,14 +1216,19 @@ def _build_stock_options_response(
     max_cost: Optional[float] = None,
     classification: Optional[str] = None,
     side: str = "BUY",
+    sell_scenario: str = settings.sell_scenario,
     search: Optional[str] = None,
     sort: str = "classification",
     page: int = 1,
     page_size: int = 50,
+    span_margins: Optional[dict[str, Optional[float]]] = None,
+    margin_reason: Optional[str] = None,
 ) -> StockOptionsResponse:
     norm_side = side.strip().upper()
     if norm_side not in ("BUY", "SELL"):
         raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'.")
+    norm_scenario = _normalize_sell_scenario(sell_scenario)
+    margins_map = span_margins or {}
 
     db_symbols = list(
         db.execute(select(StockOptionRow.symbol).distinct().order_by(StockOptionRow.symbol)).scalars()
@@ -1100,8 +1252,10 @@ def _build_stock_options_response(
         selected_expiry = None
     elif expiry and expiry in expiries:
         selected_expiry = expiry
-    elif stock_poller.universe.nearest_expiry in expiries:
+    elif stock_poller.universe.nearest_expiry and stock_poller.universe.nearest_expiry in (db_expiries or expiries):
         selected_expiry = stock_poller.universe.nearest_expiry
+    elif db_expiries:
+        selected_expiry = db_expiries[0]
     else:
         selected_expiry = expiries[0] if expiries else None
 
@@ -1143,12 +1297,16 @@ def _build_stock_options_response(
         if selected_symbol and target_price is not None:
             row_target: Optional[float] = target_price
         elif effective_spot is not None:
-            factor = 1.0 + (default_move_pct / 100.0) if r.option_type == "CE" else 1.0 - (default_move_pct / 100.0)
-            row_target = round(effective_spot * factor, 2)
+            if norm_side == "SELL" and norm_scenario == "flat":
+                row_target = effective_spot
+            else:
+                factor = 1.0 + (default_move_pct / 100.0) if r.option_type == "CE" else 1.0 - (default_move_pct / 100.0)
+                row_target = round(effective_spot * factor, 2)
         else:
             row_target = None
 
         no_data_reason: Optional[str] = None
+        margin_source = "unavailable"
         if r.lot_size is None or r.lot_size <= 0:
             be_val = None
             b_pct = None
@@ -1157,6 +1315,13 @@ def _build_stock_options_response(
             cls = "NO DATA"
             no_data_reason = "lot size missing"
         else:
+            raw_span = margins_map.get(r.instrument_key) if r.instrument_key else None
+            margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size, span_margin=raw_span)
+            if norm_side == "BUY":
+                margin_source = "premium" if margin is not None else "unavailable"
+            else:
+                margin_source = "upstox" if margin is not None else "unavailable"
+
             metrics = compute_option_metrics(
                 option_type=r.option_type,
                 strike=r.strike,
@@ -1164,14 +1329,24 @@ def _build_stock_options_response(
                 nifty_spot=effective_spot,
                 target_nifty=row_target,
                 lot_size=r.lot_size,
+                side=norm_side,
+                span_margin=margin,
             )
             be_val = metrics["break_even"]
             b_pct = break_even_pct(be_val, effective_spot)
             roi_val = metrics["roi_pct"]
-            cls = classify_option(b_pct, roi_val, be_min=be_min, roi_min=roi_min)
-            margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size)
+            cls = classify_option(
+                b_pct,
+                roi_val,
+                be_min=be_min,
+                roi_min=roi_min,
+                side=norm_side,
+                margin=margin,
+            )
             if cls == "NO DATA":
-                if r.ltp is None:
+                if norm_side == "SELL" and margin is None:
+                    no_data_reason = "margin pending" if margin_reason is None else margin_reason
+                elif r.ltp is None:
                     no_data_reason = "LTP missing"
                 elif effective_spot is None:
                     no_data_reason = "spot missing"
@@ -1205,10 +1380,12 @@ def _build_stock_options_response(
                 be_pct=b_pct,
                 roi_pct=roi_val,
                 margin=margin,
+                margin_source=margin_source,
                 classification=cls,
                 no_data_reason=no_data_reason,
                 target_used=row_target,
                 price_age_seconds=age_sec,
+                instrument_key=r.instrument_key,
             )
         )
 
@@ -1262,6 +1439,7 @@ def _build_stock_options_response(
         roi_min=roi_min,
         default_move_pct=default_move_pct,
         side=norm_side,
+        sell_scenario=norm_scenario,
         selected_symbol=selected_symbol,
         symbols=symbols,
         selected_expiry=selected_expiry,
@@ -1296,8 +1474,90 @@ def set_visible_stocks(payload: VisibleStocksIn):
     return {"visible_count": len(stock_poller.visible_symbols)}
 
 
+async def _build_stock_options_response_with_margins(
+    db: Session,
+    symbol: Optional[str] = None,
+    expiry: Optional[str] = None,
+    target_price: Optional[float] = None,
+    spot_override: Optional[float] = None,
+    default_move_pct: float = settings.default_move_pct,
+    be_min: float = settings.be_min_pct,
+    roi_min: float = settings.roi_min_pct,
+    option_type: Optional[str] = None,
+    max_strike: Optional[float] = None,
+    max_cost: Optional[float] = None,
+    classification: Optional[str] = None,
+    side: str = "BUY",
+    sell_scenario: str = settings.sell_scenario,
+    search: Optional[str] = None,
+    sort: str = "classification",
+    page: int = 1,
+    page_size: int = 50,
+) -> StockOptionsResponse:
+    norm_side = side.strip().upper()
+    span_margins: dict[str, Optional[float]] = {}
+    margin_reason: Optional[str] = None
+
+    if norm_side == "SELL":
+        # Preview ONLY the current page (page_size <= 200), never the whole universe
+        preview = _build_stock_options_response(
+            db=db,
+            symbol=symbol,
+            expiry=expiry,
+            target_price=target_price,
+            spot_override=spot_override,
+            default_move_pct=default_move_pct,
+            be_min=be_min,
+            roi_min=roi_min,
+            option_type=option_type,
+            max_strike=max_strike,
+            max_cost=max_cost,
+            classification=None,
+            side=side,
+            sell_scenario=sell_scenario,
+            search=search,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+        )
+        items = [
+            (r.instrument_key, r.lot_size)
+            for r in preview.rows
+            if r.instrument_key and r.lot_size and r.lot_size > 0
+        ]
+        status = get_token_status(db)
+        span_margins, margin_reason = await _resolve_sell_margins_for_items(
+            status["token"], status["needs_relogin"], items
+        )
+        if not span_margins and margin_reason is None and items:
+            margin_reason = "Margin API failed"
+
+    return _build_stock_options_response(
+        db=db,
+        symbol=symbol,
+        expiry=expiry,
+        target_price=target_price,
+        spot_override=spot_override,
+        default_move_pct=default_move_pct,
+        be_min=be_min,
+        roi_min=roi_min,
+        option_type=option_type,
+        max_strike=max_strike,
+        max_cost=max_cost,
+        classification=classification,
+        side=side,
+        sell_scenario=sell_scenario,
+        search=search,
+        sort=sort,
+        page=page,
+        page_size=page_size,
+        span_margins=span_margins,
+        margin_reason=margin_reason,
+    )
+
+
 @app.get("/api/stocks/options", response_model=StockOptionsResponse)
-def get_stock_options(
+async def get_stock_options(
     symbol: Optional[str] = Query(default=None),
     expiry: Optional[str] = Query(default=None),
     target_price: Optional[float] = Query(default=None, gt=0),
@@ -1310,13 +1570,14 @@ def get_stock_options(
     max_cost: Optional[float] = Query(default=None, ge=0),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
+    sell_scenario: str = Query(default=settings.sell_scenario),
     search: Optional[str] = Query(default=None),
     sort: str = Query(default="classification"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
 ):
-    return _build_stock_options_response(
+    return await _build_stock_options_response_with_margins(
         db=db,
         symbol=symbol,
         expiry=expiry,
@@ -1330,6 +1591,7 @@ def get_stock_options(
         max_cost=max_cost,
         classification=classification,
         side=side,
+        sell_scenario=sell_scenario,
         search=search,
         sort=sort,
         page=page,
@@ -1425,6 +1687,7 @@ async def ws_stocks(
     max_cost: Optional[float] = Query(default=None),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
+    sell_scenario: str = Query(default=settings.sell_scenario),
     search: Optional[str] = Query(default=None),
     sort: str = Query(default="classification"),
     page: int = Query(default=1, ge=1),
@@ -1437,7 +1700,7 @@ async def ws_stocks(
     try:
         while True:
             db.expire_all()
-            payload = _build_stock_options_response(
+            resp_obj = await _build_stock_options_response_with_margins(
                 db=db,
                 symbol=symbol,
                 expiry=expiry,
@@ -1451,12 +1714,13 @@ async def ws_stocks(
                 max_cost=max_cost,
                 classification=classification,
                 side=current_side,
+                sell_scenario=sell_scenario,
                 search=search,
                 sort=sort,
                 page=page,
                 page_size=page_size,
-            ).model_dump(mode="json")
-            await websocket.send_json(payload)
+            )
+            await websocket.send_json(resp_obj.model_dump(mode="json"))
             await asyncio.sleep(interval)
     except WebSocketDisconnect:
         return

@@ -64,6 +64,14 @@
       </div>
     </div>
 
+    <label class="field" id="sell-scenario-wrap">
+      <span>SELL scenario</span>
+      <select id="sell-scenario-select">
+        <option value="flat" {{ 'selected' if default_sell_scenario == 'flat' else '' }}>Stays flat</option>
+        <option value="adverse" {{ 'selected' if default_sell_scenario == 'adverse' else '' }}>Adverse move</option>
+      </select>
+    </label>
+
     <div class="controls-actions">
       <button id="apply-btn" class="btn btn-primary" type="button">Apply</button>
       <button id="sync-upstox-btn" class="btn btn-secondary" type="button">Sync Upstox</button>
@@ -79,6 +87,7 @@
     <span id="stale-badge" class="badge badge-closed hidden">Stale data</span>
     <span>Feed: <strong id="meta-feed">Connecting…</strong></span>
     <span>Upstox: <strong id="meta-upstox">Checking…</strong></span>
+    <span id="meta-sell-scenario" class="muted hidden">SELL scenario: Stays flat</span>
     <span id="meta-closed-note" class="muted hidden">Showing last saved data (Market Closed)</span>
   </div>
 </section>
@@ -167,8 +176,8 @@
           <th class="num">LTP</th>
           <th class="num">BE</th>
           <th class="num">BE %</th>
-          <th class="num">ROI %</th>
-          <th class="num">Margin</th>
+          <th id="th-roi" class="num">ROI %</th>
+          <th id="th-margin" class="num">Margin</th>
           <th>Class</th>
         </tr>
       </thead>

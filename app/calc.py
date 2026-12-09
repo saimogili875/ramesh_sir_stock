@@ -53,6 +53,25 @@ def profit_at_target(ltp: float, value: float, lot_size: int = DEFAULT_LOT_SIZE)
     return round((value - ltp) * lot_size, 2)
 
 
+def seller_profit_per_share(ltp: float, value: float) -> float:
+    """Return option seller profit (or loss) per share at a target expiry value."""
+    return round(ltp - value, 2)
+
+
+def seller_roi_pct(
+    ltp: float,
+    value: float,
+    lot_size: int = DEFAULT_LOT_SIZE,
+    margin: Optional[float] = None,
+) -> Optional[float]:
+    """Return percentage ROI on blocked margin for an option seller; None if margin missing/<=0."""
+    if lot_size <= 0:
+        raise ValueError("lot_size must be positive.")
+    if margin is None or margin <= 0:
+        return None
+    return round((ltp - value) * lot_size / margin * 100.0, 2)
+
+
 def intrinsic_value(option_type: str, strike: float, nifty_spot: float) -> float:
     """Return current intrinsic value given Nifty spot price."""
     return value_at_target(option_type, strike, nifty_spot)
@@ -70,12 +89,17 @@ def compute_option_metrics(
     nifty_spot: Optional[float] = None,
     target_nifty: Optional[float] = None,
     lot_size: int = DEFAULT_LOT_SIZE,
+    side: str = "BUY",
+    span_margin: Optional[float] = None,
 ) -> dict[str, Optional[float]]:
-    """Compute all buyer metrics for a single option contract.
+    """Compute buyer or seller metrics for a single option contract.
 
     Missing values (e.g., ltp is None) return None for dependent fields instead of crashing.
     """
     _normalize_option_type(option_type)
+    norm_side = side.strip().upper()
+    if norm_side not in ("BUY", "SELL"):
+        raise ValueError(f"Invalid side {side!r}; expected 'BUY' or 'SELL'.")
 
     if ltp is None:
         return {
@@ -106,8 +130,12 @@ def compute_option_metrics(
     profit: Optional[float] = None
     if target_nifty is not None:
         val_target = value_at_target(option_type, strike, target_nifty)
-        roi = roi_percent(ltp, val_target)
-        profit = profit_at_target(ltp, val_target, lot_size=lot_size)
+        if norm_side == "SELL":
+            roi = seller_roi_pct(ltp, val_target, lot_size=lot_size, margin=span_margin)
+            profit = round((ltp - val_target) * lot_size, 2)
+        else:
+            roi = roi_percent(ltp, val_target)
+            profit = profit_at_target(ltp, val_target, lot_size=lot_size)
 
     return {
         "break_even": be,
@@ -166,11 +194,17 @@ def classify_option(
     roi_pct: Optional[float],
     be_min: float = 10.0,
     roi_min: float = 6.0,
+    side: str = "BUY",
+    margin: Optional[float] = None,
 ) -> str:
     """Classify an option contract as QUALIFIED, PARTIAL, REJECTED, or NO DATA.
 
-    If BE % is below be_min and ROI % is None, returns REJECTED immediately.
+    In SELL mode, if margin is missing (None), returns NO DATA instead of REJECTED.
+    In BUY mode, if BE % is below be_min and ROI % is None, returns REJECTED immediately.
     """
+    norm_side = side.strip().upper()
+    if norm_side == "SELL" and margin is None:
+        return "NO DATA"
     if be_pct is None:
         return "NO DATA"
     be_ok = be_pct >= be_min

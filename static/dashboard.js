@@ -22,6 +22,10 @@
   const metaFeed = document.getElementById("meta-feed");
   const metaUpstox = document.getElementById("meta-upstox");
   const metaClosedNote = document.getElementById("meta-closed-note");
+  const metaSellScenario = document.getElementById("meta-sell-scenario");
+  const sellScenarioSelect = document.getElementById("sell-scenario-select");
+  const thRoi = document.getElementById("th-roi");
+  const thMargin = document.getElementById("th-margin");
   const syncUpstoxBtn = document.getElementById("sync-upstox-btn");
   const upstoxLoginBtn = document.getElementById("upstox-login-btn");
   const classSummary = document.getElementById("classification-summary");
@@ -110,6 +114,7 @@
     if (beMinInput.value !== "") params.set("be_min", beMinInput.value);
     if (roiMinInput.value !== "") params.set("roi_min", roiMinInput.value);
     params.set("side", selectedSide);
+    if (sellScenarioSelect) params.set("sell_scenario", sellScenarioSelect.value || "flat");
     if (selectedClass !== "ALL") params.set("classification", selectedClass);
     if (includeInterval) params.set("interval", String(getRefreshInterval()));
     return params.toString();
@@ -167,6 +172,17 @@
 
     const { badgeClass } = classificationMeta(row.classification);
 
+    let marginDisplay = "—";
+    if (row.margin !== null && row.margin !== undefined) {
+      marginDisplay = "₹" + fmtNum(row.margin, 2);
+    } else if (selectedSide === "SELL") {
+      marginDisplay =
+        row.no_data_reason === "margin pending"
+          ? "Fetching margin..."
+          : `Needs Upstox margin (${row.no_data_reason || "unavailable"})`;
+    }
+    const marginSource = row.margin_source || "unavailable";
+
     return [
       {
         html: `<strong>${fmtInt(row.strike)}</strong>${row.moneyness ? ` <span class="badge ${zoneClass}">${row.moneyness}</span>` : ""}`,
@@ -184,10 +200,14 @@
         cls: `num ${roiClass}`.trim(),
       },
       {
-        html: row.margin !== null && row.margin !== undefined ? "₹" + fmtNum(row.margin, 2) : "—",
+        html: marginDisplay,
         cls: "num",
+        title: `Margin source: ${marginSource}`,
       },
-      { html: `<span class="badge ${badgeClass}">${row.classification}</span>`, cls: "" },
+      {
+        html: `<span class="badge ${badgeClass}">${row.classification}</span>${row.no_data_reason ? `<div class="muted small-text">${row.no_data_reason}</div>` : ""}`,
+        cls: "",
+      },
     ];
   }
 
@@ -206,6 +226,7 @@
       const td = tr.children[idx];
       if (td.className !== cell.cls) td.className = cell.cls;
       if (td.innerHTML !== cell.html) td.innerHTML = cell.html;
+      if (cell.title && td.title !== cell.title) td.title = cell.title;
     });
   }
 
@@ -273,6 +294,15 @@
     marketBadge.textContent = data.market_label;
     marketBadge.className = `badge ${data.market_open ? "badge-open" : "badge-closed"}`;
     metaClosedNote.classList.toggle("hidden", data.market_open);
+
+    const isSell = (data.side || selectedSide) === "SELL";
+    if (thRoi) thRoi.textContent = isSell ? "ROI % (on margin)" : "ROI %";
+    if (thMargin) thMargin.textContent = isSell ? "Margin (blocked)" : "Margin";
+    if (metaSellScenario) {
+      metaSellScenario.classList.toggle("hidden", !isSell);
+      const scenLabel = (data.sell_scenario || "flat") === "adverse" ? "Adverse move" : "Stays flat";
+      metaSellScenario.textContent = `SELL scenario: ${scenLabel}`;
+    }
 
     renderExpiries(data.expiries, data.selected_expiry);
 
@@ -394,6 +424,10 @@
     localStorage.setItem(REFRESH_STORAGE_KEY, refreshSelect.value);
     connectWebSocket();
   });
+
+  if (sellScenarioSelect) {
+    sellScenarioSelect.addEventListener("change", applyAndReconnect);
+  }
 
   typeButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
