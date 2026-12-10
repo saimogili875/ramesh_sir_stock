@@ -49,7 +49,16 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    ```bash
    cp .env.example .env
    ```
-   Edit `.env` if you want to customize thresholds or connect Upstox:
+   Generate your security keys for `.env`:
+   - Admin password hash: `python3 scripts/make_password_hash.py` → set `ADMIN_PASSWORD_HASH`
+   - Session secret: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"` → set `SESSION_SECRET` (app refuses to start without a strong secret)
+   - Fernet key for Analytics Token encryption: `python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` → set `ENCRYPTION_KEY`
+
+   Key settings in `.env`:
+   - `HOST=127.0.0.1` (default local-only bind)
+   - `DEBUG=false` (disables `/docs`, `/redoc`, `/openapi.json` when false)
+   - `LEGACY_PAGES_ENABLED=false` (`/` redirects to `/stocks`, `/trades` disabled)
+   - `TRADING_ENABLED=false` (read-only mode; no order execution)
    - `LOT_SIZE=65` (default Nifty lot size, configurable)
    - `BE_MIN_PCT=10` (minimum Break-Even distance % for `QUALIFIED`)
    - `ROI_MIN_PCT=6` (minimum ROI % at Target Nifty for `QUALIFIED`)
@@ -60,6 +69,10 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    - `WARM_SWEEP_SECONDS=10` (target full sweep time for all other NSE F&O stocks)
    - `STOCK_ATM_WINDOW=10` (number of strikes above and below ATM fetched per stock)
    - `MAX_CALLS_PER_30MIN=1500` (30-minute call budget; auto-throttles HOT tier when approached)
+   - `HOT_MAX_STOCKS=25` (maximum number of top-ROI qualified stocks promoted to the HOT tier)
+   - `MIN_LTP=1.0`, `MIN_OI=0`, `STALE_MINUTES=15` (data-quality filters)
+   - `ROI_WARN_PCT=300` (flags unrealistic target ROI above this %)
+   - `CHARGES_BROKERAGE_PER_ORDER=20.0`, `CHARGES_RATE_PCT=0.1` (estimated BUY charges model)
    - `UPSTOX_API_KEY=...`
    - `UPSTOX_API_SECRET=...`
    - `UPSTOX_REDIRECT_URI=http://127.0.0.1:8000/auth/callback`

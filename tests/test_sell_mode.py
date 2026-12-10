@@ -18,12 +18,14 @@ from sqlalchemy.pool import StaticPool
 from app import main as main_module
 from app import upstox as upstox_module
 from app.database import Base, get_db
-from app.main import app, stock_poller
+from app.main import app, login_limiter, stock_poller
 from app.upstox import fetch_sell_margins, reset_margin_cache, reset_upstox_call_stats
+from helpers import TEST_ADMIN_PASS, TEST_ADMIN_USER, authenticate_client
 
 
 @pytest.fixture()
 def client():
+    login_limiter.clear_all()
     reset_margin_cache()
     reset_upstox_call_stats()
     engine = create_engine(
@@ -43,6 +45,7 @@ def client():
 
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as test_client:
+        authenticate_client(test_client)
         yield test_client
     app.dependency_overrides.clear()
 
@@ -183,7 +186,11 @@ def test_playwright_sell_mode_smoke(monkeypatch):
     async def fake_margins(token: str, items: list[tuple[str, int]]):
         return {k: 125000.0 for k, _ in items}
 
+    async def fake_option_chain(access_token: str, expiry_date=None):
+        return [], 25800.0, "2026-12-31"
+
     monkeypatch.setattr(main_module, "fetch_sell_margins", fake_margins)
+    monkeypatch.setattr(main_module, "fetch_option_chain", fake_option_chain)
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -203,7 +210,10 @@ def test_playwright_sell_mode_smoke(monkeypatch):
                 time.sleep(0.1)
 
         with TestClient(app) as c:
-            c.get("/auth/callback?code=pw", follow_redirects=False)
+            authenticate_client(c)
+            auth_resp = c.get("/auth/callback?code=pw", follow_redirects=False)
+            assert auth_resp.headers["location"] == "/?auth=ok"
+            assert c.get("/auth/status").json()["connected"] is True
             c.post(
                 "/api/stocks/manual",
                 json={
@@ -226,15 +236,28 @@ def test_playwright_sell_mode_smoke(monkeypatch):
             page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-            page.goto(f"http://127.0.0.1:{port}/stocks", wait_until="networkidle")
+            page.goto(f"http://127.0.0.1:{port}/login", wait_until="networkidle")
+            page.fill("input[name='username']", TEST_ADMIN_USER)
+            page.fill("input[name='password']", TEST_ADMIN_PASS)
+            page.click("button[type='submit']")
+            page.wait_for_url(f"http://127.0.0.1:{port}/stocks")
             page.click("#stock-show-all-btn")
+            page.wait_for_function(
+                "document.getElementById('stock-tbody').textContent.includes('RELIANCE')"
+            )
             page.click("#stock-side-toggle button[data-side='SELL']")
             page.wait_for_function(
                 "document.getElementById('stock-th-margin').textContent.includes('Margin (blocked)')"
             )
-            page.wait_for_function(
-                "document.getElementById('stock-tbody').textContent.includes('1,25,000.00')"
-            )
+            try:
+                page.wait_for_function(
+                    "document.getElementById('stock-tbody').textContent.includes('1,25,000.00')",
+                    timeout=5000,
+                )
+            except Exception as exc:
+                raise AssertionError(
+                    f"tbody was: {page.locator('#stock-tbody').text_content()!r}"
+                ) from exc
             assert "ROI % (on margin)" in page.locator("#stock-th-roi").text_content()
 
             browser.close()

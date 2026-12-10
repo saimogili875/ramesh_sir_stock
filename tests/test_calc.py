@@ -4,12 +4,15 @@ import pytest
 
 from app.calc import (
     DEFAULT_LOT_SIZE,
+    be_move_pct,
     break_even,
     break_even_pct,
     buyer_cost,
     classify_option,
     compute_option_metrics,
+    estimate_charges,
     intrinsic_value,
+    is_price_suspect,
     margin_required,
     payoff_curve,
     profit_at_target,
@@ -184,4 +187,34 @@ def test_seller_roi_and_profit_ce_and_pe():
 
     # SELL with margin None -> NO DATA, never REJECTED
     assert classify_option(0.5, None, be_min=10.0, roi_min=6.0, side="SELL", margin=None) == "NO DATA"
+
+
+def test_signed_be_move_pct_and_itm_never_qualified():
+    # OTM CE: spot=1280, strike=1400, ltp=45 -> BE=1445 -> (1445-1280)/1280*100 = +12.89%
+    otm_ce = be_move_pct("CE", 1445.0, 1280.0)
+    assert otm_ce == pytest.approx(12.890625, abs=1e-4)
+    assert classify_option(otm_ce, 20.0, be_min=10.0, roi_min=6.0) == "QUALIFIED"
+
+    # ITM CE: spot=1272, strike=1120, ltp=170 -> BE=1290 (above spot) vs deep ITM BE=1200 -> negative
+    itm_ce = be_move_pct("CE", 1200.0, 1272.0)
+    assert itm_ce < 0
+    assert classify_option(itm_ce, 50.0, be_min=10.0, roi_min=6.0) == "PARTIAL"  # never QUALIFIED
+
+    # OTM PE: spot=4000, strike=3500, ltp=40 -> BE=3460 -> (4000-3460)/4000*100 = +13.5%
+    otm_pe = be_move_pct("PE", 3460.0, 4000.0)
+    assert otm_pe == pytest.approx(13.5, abs=1e-4)
+
+    # ITM PE: spot=4000, strike=4200, ltp=250 -> BE=3950 or 4100 -> BE=4100 gives negative
+    itm_pe = be_move_pct("PE", 4100.0, 4000.0)
+    assert itm_pe < 0
+
+    # Exact boundary at be_min=10
+    assert classify_option(10.0, 6.0, be_min=10.0, roi_min=6.0) == "QUALIFIED"
+
+
+def test_suspect_price_below_intrinsic_and_charges():
+    # spot=1272, strike=1120 CE -> intrinsic=152, ltp=17.65 < 152*0.98 -> SUSPECT
+    assert is_price_suspect("CE", 1120.0, 17.65, 1272.0) is True
+    assert is_price_suspect("CE", 1120.0, 155.0, 1272.0) is False
+    assert estimate_charges(22500.0, brokerage_per_order=20.0, rate_pct=0.1) == 42.50
 

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% set active_page = 'login' %}
+{% block title %}Admin Login — Nifty Options Dashboard{% endblock %}
+
+{% block content %}
+<section class="panel" style="max-width:420px;margin:2.5rem auto;">
+  <div class="panel-header">
+    <h2>Admin Login</h2>
+  </div>
+  {% if error %}
+  <div class="alert alert-error" style="margin-bottom:0.9rem;">{{ error }}</div>
+  {% endif %}
+  <form method="post" action="/login" style="display:flex;flex-direction:column;gap:0.85rem;">
+    <label class="field">
+      <span>Username</span>
+      <input name="username" type="text" autocomplete="username" required autofocus />
+    </label>
+    <label class="field">
+      <span>Password</span>
+      <input name="password" type="password" autocomplete="current-password" required />
+    </label>
+    <button class="btn btn-primary" type="submit">Sign In</button>
+  </form>
+</section>
+{% endblock %}

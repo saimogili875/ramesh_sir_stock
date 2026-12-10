@@ -11,8 +11,13 @@
   const targetHint = document.getElementById("stock-target-hint");
   const resetTargetLink = document.getElementById("stock-reset-target");
   const defaultMoveInput = document.getElementById("stock-default-move");
+  const moveSourceSelect = document.getElementById("stock-move-source");
+  const moveHistOpt = document.getElementById("stock-move-hist-opt");
   const maxStrikeInput = document.getElementById("stock-max-strike");
   const maxCostInput = document.getElementById("stock-max-cost");
+  const minLtpInput = document.getElementById("stock-min-ltp");
+  const minOiInput = document.getElementById("stock-min-oi");
+  const staleMinInput = document.getElementById("stock-stale-min");
   const beMinInput = document.getElementById("stock-be-min");
   const roiMinInput = document.getElementById("stock-roi-min");
   const refreshSelect = document.getElementById("stock-refresh-select");
@@ -24,6 +29,7 @@
 
   const applyBtn = document.getElementById("stock-apply-btn");
   const includePartialCheckbox = document.getElementById("stock-include-partial");
+  const estChargesCheckbox = document.getElementById("stock-est-charges");
   const showAllBtn = document.getElementById("stock-show-all-btn");
   const toggleEntryBtn = document.getElementById("stock-toggle-entry-btn");
   const reloginLink = document.getElementById("stock-relogin-link");
@@ -181,8 +187,13 @@
     if (searchInput.value.trim()) params.set("search", searchInput.value.trim());
     if (expirySelect.value) params.set("expiry", expirySelect.value);
     if (defaultMoveInput.value !== "") params.set("default_move_pct", defaultMoveInput.value);
+    if (moveSourceSelect) params.set("move_source", moveSourceSelect.value || "fixed");
     if (maxStrikeInput.value) params.set("max_strike", maxStrikeInput.value);
     if (maxCostInput.value) params.set("max_cost", maxCostInput.value);
+    if (minLtpInput && minLtpInput.value !== "") params.set("min_ltp", minLtpInput.value);
+    if (minOiInput && minOiInput.value !== "") params.set("min_oi", minOiInput.value);
+    if (staleMinInput && staleMinInput.value !== "") params.set("stale_minutes", staleMinInput.value);
+    if (estChargesCheckbox && estChargesCheckbox.checked) params.set("include_charges", "true");
     if (beMinInput.value !== "") params.set("be_min", beMinInput.value);
     if (roiMinInput.value !== "") params.set("roi_min", roiMinInput.value);
     params.set("option_type", selectedType);
@@ -309,62 +320,93 @@
     setCellText(cells[4], fmtNum(row.ltp, 2), "num");
     // 5: BE
     setCellText(cells[5], fmtNum(row.break_even, 2), "num");
-    // 6: BE %
-    setCellText(
-      cells[6],
-      row.be_pct !== null && row.be_pct !== undefined ? fmtNum(row.be_pct, 2) + "%" : "—",
-      "num"
-    );
-    // 7: ROI %
+    // 6: Signed BE % + tooltip
+    let beText = "—";
+    if (row.be_pct !== null && row.be_pct !== undefined) {
+      const sign = row.be_pct > 0 ? "+" : "";
+      beText = `${sign}${fmtNum(row.be_pct, 2)}%`;
+    }
+    setCellText(cells[6], beText, "num");
+    cells[6].title = "Move needed to break even. Negative = already in the money.";
+
+    // 7: ROI % + target subtitle + Unrealistic target tag (XSS-safe)
     const roiClass =
       row.roi_pct === null || row.roi_pct === undefined
         ? "num"
         : row.roi_pct >= 0
         ? "num pos"
         : "num neg";
-    setCellText(
-      cells[7],
-      row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 1) + "%" : "—",
-      roiClass
-    );
-    // 8: Margin + tooltip
+    cells[7].className = roiClass;
+    cells[7].textContent = "";
+    const roiMain = document.createElement("div");
+    roiMain.textContent =
+      row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 1) + "%" : "—";
+    cells[7].appendChild(roiMain);
+    if (row.target_used !== null && row.target_used !== undefined) {
+      const tSub = document.createElement("div");
+      tSub.className = "muted small-text";
+      tSub.textContent = `target ${fmtInt(Math.round(row.target_used))}`;
+      cells[7].appendChild(tSub);
+    }
+    if (row.roi_warn) {
+      const warnTag = document.createElement("span");
+      warnTag.className = "badge badge-partial";
+      warnTag.textContent = "Unrealistic target";
+      cells[7].appendChild(warnTag);
+    }
+
+    // 8: Cost / Margin + lot size subtitle + est. charges + tooltip (XSS-safe)
     let marginText = "—";
     if (row.margin !== null && row.margin !== undefined) {
-      marginText = "₹" + fmtNum(row.margin, 2);
+      const displayVal =
+        selectedSide === "BUY" && row.total_cost_with_charges !== null && row.total_cost_with_charges !== undefined
+          ? row.total_cost_with_charges
+          : row.margin;
+      marginText = "₹" + fmtNum(displayVal, 2);
     } else if (selectedSide === "SELL") {
       marginText =
         row.no_data_reason === "margin pending"
           ? "Fetching margin..."
           : `Needs Upstox margin (${row.no_data_reason || "unavailable"})`;
     }
-    setCellText(cells[8], marginText, "num");
+    cells[8].className = "num";
+    cells[8].textContent = "";
+    const marginMain = document.createElement("div");
+    marginMain.textContent = marginText;
+    cells[8].appendChild(marginMain);
+    if (row.lot_size !== null && row.lot_size !== undefined) {
+      const lotSub = document.createElement("div");
+      lotSub.className = "muted small-text";
+      lotSub.textContent =
+        row.est_charges !== null && row.est_charges !== undefined
+          ? `lot ${fmtInt(row.lot_size)} (+₹${fmtNum(row.est_charges, 2)} est.)`
+          : `lot ${fmtInt(row.lot_size)}`;
+      cells[8].appendChild(lotSub);
+    }
     const marginTip = `Margin source: ${row.margin_source || "unavailable"}`;
     if (cells[8].title !== marginTip) cells[8].title = marginTip;
 
-    // 9: Class + optional no_data_reason (XSS-safe)
+    // 9: Class + optional Check price badge + no_data_reason (XSS-safe)
     cells[9].className = "";
-    let badge = cells[9].querySelector("span.badge");
-    if (!badge) {
-      cells[9].textContent = "";
-      badge = document.createElement("span");
-      cells[9].appendChild(badge);
-    }
-    const nextBadgeClass = `badge ${badgeClass}`;
-    if (badge.className !== nextBadgeClass) badge.className = nextBadgeClass;
-    if (badge.textContent !== row.classification) badge.textContent = row.classification;
+    cells[9].textContent = "";
+    const badge = document.createElement("span");
+    badge.className = `badge ${badgeClass}`;
+    badge.textContent = row.classification;
+    cells[9].appendChild(badge);
 
-    let reasonEl = cells[9].querySelector("div.no-data-reason");
+    if (row.price_quality === "SUSPECT") {
+      const suspectBadge = document.createElement("span");
+      suspectBadge.className = "badge badge-partial";
+      suspectBadge.style.marginLeft = "0.35rem";
+      suspectBadge.textContent = "Check price";
+      cells[9].appendChild(suspectBadge);
+    }
+
     if (row.no_data_reason) {
-      if (!reasonEl) {
-        reasonEl = document.createElement("div");
-        reasonEl.className = "muted small-text no-data-reason";
-        cells[9].appendChild(reasonEl);
-      }
-      if (reasonEl.textContent !== row.no_data_reason) {
-        reasonEl.textContent = row.no_data_reason;
-      }
-    } else if (reasonEl) {
-      reasonEl.remove();
+      const reasonEl = document.createElement("div");
+      reasonEl.className = "muted small-text no-data-reason";
+      reasonEl.textContent = row.no_data_reason;
+      cells[9].appendChild(reasonEl);
     }
   }
 
@@ -451,8 +493,22 @@
     throttledBadge.classList.toggle("hidden", !data.throttled);
 
     const isSell = (data.side || selectedSide) === "SELL";
-    if (thRoi) thRoi.textContent = isSell ? "ROI % (on margin)" : "ROI %";
-    if (thMargin) thMargin.textContent = isSell ? "Margin (blocked)" : "Margin";
+    if (thRoi) {
+      thRoi.textContent = isSell ? "ROI % (on margin)" : "ROI % @ target";
+      thRoi.title = isSell
+        ? "Return on blocked SELL margin at target price"
+        : "Estimated return if the stock reaches the target price at expiry. Ignores time value, brokerage and taxes.";
+    }
+    if (thMargin) {
+      thMargin.textContent = isSell ? "Margin (blocked)" : "Cost (premium x lot)";
+    }
+    if (moveHistOpt) {
+      const avail = Boolean(data.historical_moves_available);
+      moveHistOpt.disabled = !avail;
+      moveHistOpt.title = avail
+        ? "Median monthly move from Upstox historical candles"
+        : "Connect Upstox token to use historical monthly move";
+    }
     if (sellScenarioNote) {
       sellScenarioNote.classList.toggle("hidden", !isSell);
       const scenLabel = (data.sell_scenario || "flat") === "adverse" ? "Adverse move" : "Stays flat";
@@ -483,9 +539,9 @@
     const warmSec = Math.round(data.warm_sweep_seconds || 10);
     statusLine.textContent = `Loaded ${data.stocks_loaded || 0} of ${data.stocks_total || 0} F&O stocks | Last fetch ${fetchIst} | Hot: ${data.hot_count || 0} stocks @${hotSec}s | Others @${warmSec}s`;
 
-    // Delayed badge if data is older than 3x poll_seconds
-    if (fetchIso) {
-      const ageSec = (Date.now() - new Date(fetchIso).getTime()) / 1000;
+    // Delayed badge based strictly on server-side last_fetch_time (never rows[0])
+    if (data.last_fetch_time) {
+      const ageSec = (Date.now() - new Date(data.last_fetch_time).getTime()) / 1000;
       const threshold = 3 * (data.poll_seconds || getRefreshInterval());
       delayedBadge.classList.toggle("hidden", !data.market_open || ageSec <= threshold);
     } else {
@@ -651,6 +707,20 @@
     applyAndReconnect();
   });
 
+  if (estChargesCheckbox) {
+    estChargesCheckbox.addEventListener("change", () => {
+      currentPage = 1;
+      applyAndReconnect();
+    });
+  }
+
+  if (moveSourceSelect) {
+    moveSourceSelect.addEventListener("change", () => {
+      currentPage = 1;
+      applyAndReconnect();
+    });
+  }
+
   [
     searchInput,
     spotInput,
@@ -658,9 +728,13 @@
     defaultMoveInput,
     maxStrikeInput,
     maxCostInput,
+    minLtpInput,
+    minOiInput,
+    staleMinInput,
     beMinInput,
     roiMinInput,
   ].forEach((input) => {
+    if (!input) return;
     input.addEventListener("input", scheduleAutoApply);
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {

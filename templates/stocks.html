@@ -1,5 +1,6 @@
 {% extends "base.html" %}
-{% block title %}Stock Options Screener — Nifty Options Dashboard{% endblock %}
+{% block title %}F&amp;O Stocks — Options Screener{% endblock %}
+{% block brand_title %}F&amp;O Stocks{% endblock %}
 
 {% block content %}
 <section class="panel controls-panel">
@@ -47,6 +48,14 @@
     </label>
 
     <label class="field">
+      <span>Move source</span>
+      <select id="stock-move-source">
+        <option value="fixed" selected>Fixed %</option>
+        <option value="historical" id="stock-move-hist-opt" disabled title="Connect Upstox token to use historical monthly move">Stock's typical monthly move</option>
+      </select>
+    </label>
+
+    <label class="field">
       <span>Max strike</span>
       <input id="stock-max-strike" type="number" step="50" placeholder="Optional" />
     </label>
@@ -54,6 +63,21 @@
     <label class="field">
       <span>Max cost (₹)</span>
       <input id="stock-max-cost" type="number" step="500" min="0" placeholder="Optional" />
+    </label>
+
+    <label class="field">
+      <span>Min LTP (₹)</span>
+      <input id="stock-min-ltp" type="number" step="0.5" min="0" value="{{ default_min_ltp }}" />
+    </label>
+
+    <label class="field">
+      <span>Min OI</span>
+      <input id="stock-min-oi" type="number" step="100" min="0" value="{{ default_min_oi }}" />
+    </label>
+
+    <label class="field">
+      <span>Stale (min)</span>
+      <input id="stock-stale-min" type="number" step="1" min="0" value="{{ default_stale_minutes }}" />
     </label>
 
     <label class="field">
@@ -117,6 +141,10 @@
       <label class="small-text" style="display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;">
         <input id="stock-include-partial" type="checkbox" />
         Include PARTIAL
+      </label>
+      <label class="small-text" style="display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;" title="Adds estimated brokerage and statutory fees to BUY cost">
+        <input id="stock-est-charges" type="checkbox" />
+        Est. charges
       </label>
       <button id="stock-show-all-btn" class="btn btn-secondary" type="button">Show all classes</button>
       <button id="stock-toggle-entry-btn" class="btn btn-secondary" type="button">+ Manual / CSV</button>
@@ -219,13 +247,13 @@
         <tr>
           <th>Stock</th>
           <th>Expiry</th>
-          <th class="num">SP</th>
+          <th class="num">Strike</th>
           <th>CE/PE</th>
           <th class="num">LTP</th>
           <th class="num">BE</th>
-          <th class="num">BE %</th>
-          <th id="stock-th-roi" class="num">ROI %</th>
-          <th id="stock-th-margin" class="num">Margin</th>
+          <th class="num" title="Move needed to break even. Negative = already in the money.">BE %</th>
+          <th id="stock-th-roi" class="num" title="Estimated return if the stock reaches the target price at expiry. Ignores time value, brokerage and taxes.">ROI % @ target</th>
+          <th id="stock-th-margin" class="num">Cost (premium x lot)</th>
           <th>Class</th>
         </tr>
       </thead>

@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Settings — Nifty Options Dashboard{% endblock %}
+
+{% block content %}
+<section class="panel">
+  <div class="panel-header">
+    <h2>Upstox Token &amp; Connection</h2>
+    <span class="badge {{ 'badge-open' if not needs_relogin else 'badge-closed' }}" id="settings-mode-badge">
+      Mode: {{ token_mode }}
+    </span>
+  </div>
+
+  <div class="meta-strip" style="margin-top:0;border-top:none;padding-top:0;margin-bottom:1rem;">
+    <span>Active Mode: <strong id="settings-mode">{{ token_mode }}</strong></span>
+    <span>Analytics Token: <strong id="settings-masked">{{ analytics_masked or 'Not set' }}</strong></span>
+    <span>Daily OAuth Expiry: <strong id="settings-expiry">{{ expires_at_ist or '—' }}</strong></span>
+    <span>Trading Mode: <strong>{{ 'Enabled' if trading_enabled else 'Disabled (read-only)' }}</strong></span>
+  </div>
+
+  <div class="entry-grid">
+    <form id="analytics-token-form" class="entry-card">
+      <h3>Upstox Analytics Token (Encrypted)</h3>
+      <p class="muted small-text">
+        Stored encrypted with Fernet in SQLite. Only the last 4 characters are shown after saving.
+      </p>
+      <label class="field">
+        <span>Analytics Token</span>
+        <input id="analytics-token-input" type="password" placeholder="Paste Upstox Analytics Token" required />
+      </label>
+      <div class="action-group">
+        <button id="save-token-btn" class="btn btn-primary" type="submit">Save Encrypted Token</button>
+        <button id="clear-token-btn" class="btn btn-danger" type="button">Clear Analytics Token</button>
+      </div>
+    </form>
+
+    <div class="entry-card">
+      <h3>Daily OAuth &amp; Connection Test</h3>
+      <p class="muted small-text">
+        If no Analytics Token is set, the app uses the daily OAuth token (expires at 03:30 IST).
+      </p>
+      <div class="action-group" style="flex-wrap:wrap;">
+        <a href="/auth/login" class="btn btn-secondary" style="text-decoration:none;">Upstox OAuth Login</a>
+        <button id="test-conn-btn" class="btn btn-primary" type="button">Test connection</button>
+      </div>
+      <div id="test-results" class="small-text muted" style="margin-top:0.5rem;">
+        Click "Test connection" to verify LTP, Option Chain, and Margin access.
+      </div>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/settings.js?v={{ asset_v('settings.js') }}"></script>
+{% endblock %}

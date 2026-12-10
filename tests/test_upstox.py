@@ -13,12 +13,14 @@ from starlette.websockets import WebSocketDisconnect
 
 from app import main as main_module
 from app.database import Base, get_db
-from app.main import app, poll_upstox_once, poller
+from app.main import app, login_limiter, poll_upstox_once, poller
 from app.upstox import UpstoxError, parse_upstox_option_chain, reset_upstox_call_stats
+from helpers import authenticate_client
 
 
 @pytest.fixture()
 def client():
+    login_limiter.clear_all()
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -36,6 +38,7 @@ def client():
 
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as test_client:
+        authenticate_client(test_client)
         yield test_client
     app.dependency_overrides.clear()
 

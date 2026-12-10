@@ -120,6 +120,9 @@ class StockOptionRowIn(BaseModel):
     spot_price: Optional[float] = Field(default=None, gt=0)
     lot_size: Optional[int] = Field(default=None, ge=1)
     instrument_key: Optional[str] = Field(default=None, max_length=64)
+    oi: Optional[int] = Field(default=None, ge=0)
+    volume: Optional[int] = Field(default=None, ge=0)
+    last_trade_time: Optional[datetime] = None
 
     @field_validator("symbol", "option_type", mode="before")
     @classmethod
@@ -149,6 +152,14 @@ class StockOptionRowComputed(BaseModel):
     margin: Optional[float]
     margin_source: str = "unavailable"
     classification: str
+    price_quality: str = "OK"
+    roi_warn: bool = False
+    oi: Optional[int] = None
+    volume: Optional[int] = None
+    last_trade_time: Optional[str] = None
+    est_charges: Optional[float] = None
+    total_cost_with_charges: Optional[float] = None
+    move_pct_used: Optional[float] = None
     no_data_reason: Optional[str] = None
     target_used: Optional[float] = None
     price_age_seconds: Optional[float] = None
@@ -166,6 +177,10 @@ class StockOptionsResponse(BaseModel):
     be_min: float = 10.0
     roi_min: float = 6.0
     default_move_pct: float = 15.0
+    roi_warn_pct: float = 300.0
+    include_charges: bool = False
+    move_source: str = "fixed"
+    historical_moves_available: bool = False
     side: str = "BUY"
     sell_scenario: str = "flat"
     selected_symbol: Optional[str]

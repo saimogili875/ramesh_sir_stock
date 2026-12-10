@@ -1,0 +1,227 @@
+"""Security, authentication, CSRF, encrypted token, and capability tests."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+from starlette.websockets import WebSocketDisconnect
+
+from app import main as main_module
+from app.database import Base, get_db
+from app.main import app, login_limiter
+from app.models import AppSetting
+from app.security import validate_session_secret
+from app.upstox import (
+    ANALYTICS_TOKEN_KEY,
+    IST,
+    get_active_token,
+    save_access_token,
+    save_analytics_token,
+)
+from helpers import TEST_ADMIN_PASS, TEST_ADMIN_USER, authenticate_client
+
+
+@pytest.fixture()
+def raw_client():
+    login_limiter.clear_all()
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as test_client:
+        yield test_client, TestingSessionLocal
+    app.dependency_overrides.clear()
+
+
+def test_session_secret_validation():
+    with pytest.raises(RuntimeError):
+        validate_session_secret("")
+    with pytest.raises(RuntimeError):
+        validate_session_secret("change-me")
+    with pytest.raises(RuntimeError):
+        validate_session_secret("short")
+    validate_session_secret("a-very-strong-random-session-secret-key")
+
+
+def test_unauthenticated_requests_are_rejected(raw_client):
+    client, _ = raw_client
+
+    # Public /health returns ONLY {"status": "ok"}
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+
+    # Docs disabled when DEBUG=false (unauthenticated redirects to /login; authenticated returns 404)
+    assert client.get("/docs", follow_redirects=False).status_code == 302
+    assert client.get("/redoc", follow_redirects=False).status_code == 302
+    assert client.get("/openapi.json", follow_redirects=False).status_code == 302
+
+    # Protected HTML pages redirect to /login
+    for path in ("/stocks", "/agent", "/settings"):
+        r = client.get(path, follow_redirects=False)
+        assert r.status_code == 302
+        assert r.headers["location"] == "/login"
+
+    # Protected API & Auth endpoints return 401
+    assert client.get("/api/options").status_code == 401
+    assert client.get("/api/stocks/options").status_code == 401
+    assert client.get("/api/status").status_code == 401
+    assert client.get("/auth/status").status_code == 401
+
+    # Protected WebSockets close with code 1008
+    for ws_path in ("/ws/options", "/ws/stocks"):
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(ws_path):
+                pass
+        assert exc_info.value.code == 1008
+
+
+def test_login_success_failure_and_rate_limit(raw_client):
+    client, _ = raw_client
+
+    # 5 failed attempts -> 401, 6th -> 429 locked
+    for _ in range(5):
+        r = client.post(
+            "/login",
+            data={"username": TEST_ADMIN_USER, "password": "wrong-password"},
+            follow_redirects=False,
+        )
+        assert r.status_code == 401
+
+    locked = client.post(
+        "/login",
+        data={"username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS},
+        follow_redirects=False,
+    )
+    assert locked.status_code == 429
+    assert "Too many failed login attempts" in locked.text
+
+    # After limiter clears, valid login succeeds & sets HttpOnly SameSite=Strict cookie
+    login_limiter.clear_all()
+    ok = client.post(
+        "/login",
+        data={"username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS},
+        follow_redirects=False,
+    )
+    assert ok.status_code == 302
+    assert ok.headers["location"] == "/stocks"
+    set_cookie = ok.headers.get("set-cookie", "").lower()
+    assert "httponly" in set_cookie
+    assert "samesite=strict" in set_cookie
+
+    # / redirects to /stocks and /trades is 404 when LEGACY_PAGES_ENABLED=false
+    root = client.get("/", follow_redirects=False)
+    assert root.status_code == 302
+    assert root.headers["location"] == "/stocks"
+    assert client.get("/trades").status_code == 404
+
+
+def test_csrf_protection_rejects_missing_token(raw_client):
+    client, _ = raw_client
+    csrf = authenticate_client(client)
+
+    # Remove CSRF header -> 403
+    client.headers.pop("X-CSRF-Token", None)
+    r = client.post("/api/stocks/visible", json={"symbols": ["RELIANCE"]})
+    assert r.status_code == 403
+
+    # Restore CSRF header -> 200
+    client.headers["X-CSRF-Token"] = csrf
+    r_ok = client.post("/api/stocks/visible", json={"symbols": ["RELIANCE"]})
+    assert r_ok.status_code == 200
+
+
+def test_analytics_token_encrypted_and_selection_order(raw_client):
+    client, SessionLocal = raw_client
+    authenticate_client(client)
+
+    secret_token = "super-secret-analytics-token-9876"
+    save_resp = client.post("/api/settings/analytics-token", json={"token": secret_token})
+    assert save_resp.status_code == 200
+    body = save_resp.json()
+    assert body["masked"] == "••••9876"
+    assert secret_token not in save_resp.text
+
+    # Verify DB stores ciphertext, not plaintext
+    db = SessionLocal()
+    try:
+        row = db.get(AppSetting, ANALYTICS_TOKEN_KEY)
+        assert row is not None and row.value is not None
+        assert secret_token not in row.value
+
+        # Analytics token takes priority over daily OAuth token
+        save_access_token(db, "daily-oauth-token-1111")
+        active = get_active_token(db)
+        assert active["mode"] == "analytics"
+        assert active["token"] == secret_token
+
+        # Clear analytics token -> falls back to daily token with 03:30 IST expiry
+        client.delete("/api/settings/analytics-token")
+        db.expire_all()
+        active_daily = get_active_token(db)
+        assert active_daily["mode"] == "daily"
+        assert active_daily["token"] == "daily-oauth-token-1111"
+        assert "03:30 IST" in active_daily["expires_at_ist"]
+
+        # Past 03:30 IST next day -> expired
+        future_ist = datetime(2099, 1, 2, 4, 0, tzinfo=IST)
+        expired = get_active_token(db, now_ist=future_ist)
+        assert expired["mode"] == "expired"
+        assert expired["token"] is None
+        assert expired["needs_relogin"] is True
+    finally:
+        db.close()
+
+    # Settings page never leaks full token; docs remain 404 even when authenticated
+    assert client.get("/docs").status_code == 404
+    assert client.get("/redoc").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+    settings_html = client.get("/settings").text
+    assert secret_token not in settings_html
+
+
+def test_connection_capability_mapping(raw_client, monkeypatch):
+    client, SessionLocal = raw_client
+    authenticate_client(client)
+
+    db = SessionLocal()
+    try:
+        save_analytics_token(db, "tok-cap-1234")
+    finally:
+        db.close()
+
+    async def fake_capabilities(token: str):
+        return {
+            "ok": True,
+            "ltp": {"allowed": True, "error": None},
+            "option_chain": {"allowed": True, "error": None},
+            "margin": {"allowed": False, "error": "HTTP 403: forbidden"},
+            "allowed_list": ["ltp", "option_chain"],
+        }
+
+    monkeypatch.setattr(main_module, "probe_token_capabilities", fake_capabilities)
+    resp = client.post("/api/settings/test-connection")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["mode"] == "analytics"
+    assert data["allowed_list"] == ["ltp", "option_chain"]
+    assert data["margin"]["allowed"] is False

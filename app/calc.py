@@ -39,11 +39,17 @@ def value_at_target(option_type: str, strike: float, target_nifty: float) -> flo
     return round(max(strike - target_nifty, 0.0), 2)
 
 
-def roi_percent(ltp: float, value: float) -> Optional[float]:
-    """Return percentage ROI for a buyer; returns None if ltp <= 0."""
+def roi_percent_raw(ltp: float, value: float) -> Optional[float]:
+    """Return unrounded percentage ROI for a buyer; returns None if ltp <= 0."""
     if ltp <= 0:
         return None
-    return round((value - ltp) / ltp * 100.0, 2)
+    return (value - ltp) / ltp * 100.0
+
+
+def roi_percent(ltp: float, value: float) -> Optional[float]:
+    """Return percentage ROI for a buyer; returns None if ltp <= 0."""
+    raw = roi_percent_raw(ltp, value)
+    return round(raw, 2) if raw is not None else None
 
 
 def profit_at_target(ltp: float, value: float, lot_size: int = DEFAULT_LOT_SIZE) -> float:
@@ -58,6 +64,20 @@ def seller_profit_per_share(ltp: float, value: float) -> float:
     return round(ltp - value, 2)
 
 
+def seller_roi_pct_raw(
+    ltp: float,
+    value: float,
+    lot_size: int = DEFAULT_LOT_SIZE,
+    margin: Optional[float] = None,
+) -> Optional[float]:
+    """Return unrounded percentage ROI on blocked margin for an option seller."""
+    if lot_size <= 0:
+        raise ValueError("lot_size must be positive.")
+    if margin is None or margin <= 0:
+        return None
+    return (ltp - value) * lot_size / margin * 100.0
+
+
 def seller_roi_pct(
     ltp: float,
     value: float,
@@ -65,11 +85,8 @@ def seller_roi_pct(
     margin: Optional[float] = None,
 ) -> Optional[float]:
     """Return percentage ROI on blocked margin for an option seller; None if margin missing/<=0."""
-    if lot_size <= 0:
-        raise ValueError("lot_size must be positive.")
-    if margin is None or margin <= 0:
-        return None
-    return round((ltp - value) * lot_size / margin * 100.0, 2)
+    raw = seller_roi_pct_raw(ltp, value, lot_size=lot_size, margin=margin)
+    return round(raw, 2) if raw is not None else None
 
 
 def intrinsic_value(option_type: str, strike: float, nifty_spot: float) -> float:
@@ -107,6 +124,7 @@ def compute_option_metrics(
             "cost": None,
             "value_at_target": None,
             "roi_pct": None,
+            "roi_pct_raw": None,
             "profit": None,
             "intrinsic": (
                 intrinsic_value(option_type, strike, nifty_spot)
@@ -127,14 +145,17 @@ def compute_option_metrics(
 
     val_target: Optional[float] = None
     roi: Optional[float] = None
+    roi_raw: Optional[float] = None
     profit: Optional[float] = None
     if target_nifty is not None:
         val_target = value_at_target(option_type, strike, target_nifty)
         if norm_side == "SELL":
-            roi = seller_roi_pct(ltp, val_target, lot_size=lot_size, margin=span_margin)
+            roi_raw = seller_roi_pct_raw(ltp, val_target, lot_size=lot_size, margin=span_margin)
+            roi = round(roi_raw, 2) if roi_raw is not None else None
             profit = round((ltp - val_target) * lot_size, 2)
         else:
-            roi = roi_percent(ltp, val_target)
+            roi_raw = roi_percent_raw(ltp, val_target)
+            roi = round(roi_raw, 2) if roi_raw is not None else None
             profit = profit_at_target(ltp, val_target, lot_size=lot_size)
 
     return {
@@ -142,6 +163,7 @@ def compute_option_metrics(
         "cost": cost,
         "value_at_target": val_target,
         "roi_pct": roi,
+        "roi_pct_raw": roi_raw,
         "profit": profit,
         "intrinsic": intrinsic,
         "time_value": tv,
@@ -182,11 +204,52 @@ def payoff_curve(
     }
 
 
-def break_even_pct(be: Optional[float], spot: Optional[float]) -> Optional[float]:
-    """Return percentage distance from Nifty spot to break-even; None if missing."""
+def be_move_pct(
+    option_type: str, be: Optional[float], spot: Optional[float]
+) -> Optional[float]:
+    """Return signed % move needed from spot to reach break-even (unrounded).
+
+    CE: (be - spot) / spot * 100
+    PE: (spot - be) / spot * 100
+    Positive = stock must move in buyer's favour; Negative = already past BE (ITM).
+    """
     if be is None or spot is None or spot <= 0:
         return None
-    return round(abs(be - spot) / spot * 100.0, 2)
+    opt = _normalize_option_type(option_type)
+    if opt == "CE":
+        return (be - spot) / spot * 100.0
+    return (spot - be) / spot * 100.0
+
+
+def break_even_pct(be: Optional[float], spot: Optional[float]) -> Optional[float]:
+    """Return signed percentage distance from spot to CE break-even; None if missing."""
+    if be is None or spot is None or spot <= 0:
+        return None
+    return round((be - spot) / spot * 100.0, 2)
+
+
+def is_price_suspect(
+    option_type: str,
+    strike: float,
+    ltp: Optional[float],
+    spot: Optional[float],
+) -> bool:
+    """Return True when LTP is impossibly below intrinsic value (< intrinsic * 0.98)."""
+    if ltp is None or spot is None or spot <= 0:
+        return False
+    intr = intrinsic_value(option_type, strike, spot)
+    return ltp < intr * 0.98
+
+
+def estimate_charges(
+    amount: Optional[float],
+    brokerage_per_order: float = 20.0,
+    rate_pct: float = 0.1,
+) -> Optional[float]:
+    """Return simple estimated brokerage + statutory charges in INR."""
+    if amount is None:
+        return None
+    return round(brokerage_per_order + (amount * rate_pct / 100.0), 2)
 
 
 def classify_option(

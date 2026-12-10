@@ -9,8 +9,25 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
+    host: str = os.getenv("HOST", "127.0.0.1")
+    debug: bool = _env_bool("DEBUG", False)
+    legacy_pages_enabled: bool = _env_bool("LEGACY_PAGES_ENABLED", False)
+    trading_enabled: bool = _env_bool("TRADING_ENABLED", False)
+
+    admin_username: str = os.getenv("ADMIN_USERNAME", "admin")
+    admin_password_hash: str = os.getenv("ADMIN_PASSWORD_HASH", "")
+    session_secret: str = os.getenv("SESSION_SECRET", "")
+    encryption_key: str = os.getenv("ENCRYPTION_KEY", "")
+
     lot_size: int = int(os.getenv("LOT_SIZE", "65"))
     database_url: str = os.getenv("DATABASE_URL", "sqlite:///./nifty_dashboard.db")
     be_min_pct: float = float(os.getenv("BE_MIN_PCT", "10"))
@@ -22,6 +39,13 @@ class Settings:
     warm_sweep_seconds: float = float(os.getenv("WARM_SWEEP_SECONDS", "10"))
     stock_atm_window: int = int(os.getenv("STOCK_ATM_WINDOW", "10"))
     max_calls_per_30min: int = int(os.getenv("MAX_CALLS_PER_30MIN", "1500"))
+    hot_max_stocks: int = int(os.getenv("HOT_MAX_STOCKS", "25"))
+    min_ltp: float = float(os.getenv("MIN_LTP", "1.0"))
+    min_oi: int = int(os.getenv("MIN_OI", "0"))
+    stale_minutes: int = int(os.getenv("STALE_MINUTES", "15"))
+    roi_warn_pct: float = float(os.getenv("ROI_WARN_PCT", "300"))
+    charges_brokerage_per_order: float = float(os.getenv("CHARGES_BROKERAGE_PER_ORDER", "20.0"))
+    charges_rate_pct: float = float(os.getenv("CHARGES_RATE_PCT", "0.1"))
     instruments_cache_path: str = os.getenv(
         "INSTRUMENTS_CACHE_PATH", "data/nse_instruments.json.gz"
     )

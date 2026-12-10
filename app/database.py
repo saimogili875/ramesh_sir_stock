@@ -51,3 +51,6 @@ def init_db(target_engine=None) -> None:
     Base.metadata.create_all(bind=eng)
     _ensure_column(eng, "option_rows", "instrument_key", "VARCHAR(64)")
     _ensure_column(eng, "stock_option_rows", "instrument_key", "VARCHAR(64)")
+    _ensure_column(eng, "stock_option_rows", "oi", "INTEGER")
+    _ensure_column(eng, "stock_option_rows", "volume", "INTEGER")
+    _ensure_column(eng, "stock_option_rows", "last_trade_time", "DATETIME")

@@ -30,11 +30,13 @@ from app.instruments import (
 from app.main import (
     StockPollerState,
     app,
+    login_limiter,
     poll_stocks_once,
     select_tier_symbols,
     stock_poller,
 )
 from app.upstox import UpstoxError, reset_upstox_call_stats
+from helpers import TEST_ADMIN_PASS, TEST_ADMIN_USER, authenticate_client
 
 
 def _sample_nse_items() -> list[dict]:
@@ -123,7 +125,9 @@ def client():
     stock_poller.backoff_seconds = 1.0
 
     app.dependency_overrides[get_db] = override_get_db
+    login_limiter.clear_all()
     with TestClient(app) as test_client:
+        authenticate_client(test_client)
         yield test_client
     app.dependency_overrides.clear()
 
@@ -344,7 +348,11 @@ def test_playwright_stocks_smoke():
             page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-            page.goto(f"http://127.0.0.1:{port}/stocks", wait_until="networkidle")
+            page.goto(f"http://127.0.0.1:{port}/login", wait_until="networkidle")
+            page.fill("input[name='username']", TEST_ADMIN_USER)
+            page.fill("input[name='password']", TEST_ADMIN_PASS)
+            page.click("button[type='submit']")
+            page.wait_for_url(f"http://127.0.0.1:{port}/stocks")
             assert page.locator("#stock-status-line").is_visible()
 
             # Open + Manual / CSV and click Load Sample Stocks

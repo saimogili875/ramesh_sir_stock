@@ -11,13 +11,17 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app import main as main_module
+from app.config import Settings
 from app.database import Base, get_db
-from app.main import app
+from app.main import app, login_limiter, stock_poller
 from app.market_hours import is_market_open, market_status_label
+from helpers import authenticate_client
 
 
 @pytest.fixture()
 def client():
+    login_limiter.clear_all()
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -35,6 +39,7 @@ def client():
 
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as test_client:
+        authenticate_client(test_client)
         yield test_client
     app.dependency_overrides.clear()
 
@@ -42,10 +47,7 @@ def client():
 def test_health_endpoint(client: TestClient):
     resp = client.get("/health")
     assert resp.status_code == 200
-    data = resp.json()
-    assert data["status"] == "ok"
-    assert isinstance(data["market_open"], bool)
-    assert data["market_label"] in ("Market Open", "Market Closed")
+    assert resp.json() == {"status": "ok"}
 
 
 def test_manual_entry_and_computed_options(client: TestClient):
@@ -186,7 +188,9 @@ def test_market_hours_ist():
     assert is_market_open(datetime(2026, 12, 6, 11, 0, tzinfo=ist)) is False
 
 
-def test_dashboard_page_and_static_assets(client: TestClient):
+def test_dashboard_page_and_static_assets(client: TestClient, monkeypatch):
+    from dataclasses import replace
+    monkeypatch.setattr(main_module, "settings", replace(main_module.settings, legacy_pages_enabled=True))
     page = client.get("/")
     assert page.status_code == 200
     assert "Nifty Options" in page.text
@@ -202,7 +206,9 @@ def test_dashboard_page_and_static_assets(client: TestClient):
     assert "loadOptions" in js.text
 
 
-def test_trades_page_and_payoff_endpoint(client: TestClient):
+def test_trades_page_and_payoff_endpoint(client: TestClient, monkeypatch):
+    from dataclasses import replace
+    monkeypatch.setattr(main_module, "settings", replace(main_module.settings, legacy_pages_enabled=True))
     page = client.get("/trades")
     assert page.status_code == 200
     assert "Trade Journal" in page.text
@@ -298,7 +304,7 @@ def test_nse_holiday_is_market_closed():
 def test_stocks_screener_page_and_api(client: TestClient):
     page = client.get("/stocks")
     assert page.status_code == 200
-    assert "Stock Options Screener" in page.text
+    assert ("F&amp;O Stocks" in page.text or "F&O Stocks" in page.text)
 
     js = client.get("/static/stocks.js")
     assert js.status_code == 200

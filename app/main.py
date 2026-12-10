@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hmac
 import io
+import logging
 import math
 import os
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     File,
@@ -27,16 +30,19 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.calc import (
+    be_move_pct,
     break_even_pct,
     classify_option,
     compute_option_metrics,
+    estimate_charges,
+    is_price_suspect,
     margin_required,
     payoff_curve,
 )
@@ -61,21 +67,38 @@ from app.instruments import (
     load_or_download_instruments,
     select_strikes_around_spot,
 )
+from app.security import (
+    SESSION_COOKIE_NAME,
+    SESSION_MAX_AGE_SECONDS,
+    LoginRateLimiter,
+    create_session_token,
+    validate_session_secret,
+    verify_admin_credentials,
+    verify_session_token,
+)
 from app.upstox import (
     UpstoxError,
     build_login_url,
     clear_access_token,
+    clear_analytics_token,
     exchange_code_for_token,
     fetch_ltp_batch,
     fetch_option_chain,
+    fetch_quotes_batch,
     fetch_sell_margins,
+    fetch_typical_monthly_move,
+    get_active_token,
     get_token_status,
     get_upstox_call_stats,
     record_upstox_call,
     save_access_token,
+    save_analytics_token,
+    probe_token_capabilities,
 )
 
+logger = logging.getLogger("nifty_dashboard")
 IST = ZoneInfo("Asia/Kolkata")
+login_limiter = LoginRateLimiter()
 
 
 @dataclass
@@ -158,14 +181,20 @@ async def poll_stocks_once(db: Session) -> None:
             return
         status = get_token_status(db)
         if not status["token"] or status["needs_relogin"]:
+            if status.get("mode") == "expired":
+                poller.last_warning = "Please re-login"
+                poller.needs_relogin = True
             return
         if not stock_poller.universe.stocks:
             return
 
+        qualified_capped = set(
+            sorted(stock_poller.qualified_symbols)[: max(0, settings.hot_max_stocks)]
+        )
         hot_set = (
             stock_poller.visible_symbols
             | stock_poller.selected_symbols
-            | stock_poller.qualified_symbols
+            | qualified_capped
         )
         hot, warm_batch, next_cursor = select_tier_symbols(
             stock_poller.universe,
@@ -269,6 +298,9 @@ async def poll_upstox_once(db: Session) -> None:
             return
         status = get_token_status(db)
         if not status["token"] or status["needs_relogin"]:
+            if status.get("mode") == "expired":
+                poller.last_warning = "Please re-login"
+                poller.needs_relogin = True
             return
 
         record_upstox_call()
@@ -334,6 +366,12 @@ async def _background_poller_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    validate_session_secret(settings.session_secret)
+    if settings.host == "0.0.0.0" and not settings.admin_password_hash:
+        logger.warning(
+            "SECURITY WARNING: HOST is 0.0.0.0 while ADMIN_PASSWORD_HASH is not set! "
+            "Run scripts/make_password_hash.py and set ADMIN_PASSWORD_HASH in .env."
+        )
     init_db()
     poller.backoff_seconds = settings.poll_seconds
     stock_poller.backoff_seconds = settings.hot_poll_seconds
@@ -350,7 +388,13 @@ async def lifespan(_: FastAPI):
             await poller_task
 
 
-app = FastAPI(title="Nifty Options Dashboard", lifespan=lifespan)
+app = FastAPI(
+    title="Nifty Options Dashboard",
+    lifespan=lifespan,
+    docs_url="/docs" if settings.debug else None,
+    redoc_url="/redoc" if settings.debug else None,
+    openapi_url="/openapi.json" if settings.debug else None,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
@@ -365,6 +409,52 @@ def _asset_version(filename: str) -> str:
 
 
 templates.env.globals["asset_v"] = _asset_version
+
+
+def _get_csrf_token(request: Request) -> str:
+    return getattr(request.state, "csrf_token", "")
+
+
+templates.env.globals["csrf_token"] = _get_csrf_token
+
+
+def _is_public_path(path: str) -> bool:
+    if path in ("/health", "/login", "/auth/callback"):
+        return True
+    if path.startswith("/static/"):
+        return True
+    if settings.debug and path in ("/docs", "/redoc", "/openapi.json"):
+        return True
+    return False
+
+
+def _require_ws_session(websocket: WebSocket) -> bool:
+    cookie = websocket.cookies.get(SESSION_COOKIE_NAME)
+    return verify_session_token(cookie, settings.session_secret) is not None
+
+
+@app.middleware("http")
+async def auth_and_csrf_middleware(request: Request, call_next):
+    path = request.url.path
+    if _is_public_path(path):
+        return await call_next(request)
+
+    cookie = request.cookies.get(SESSION_COOKIE_NAME)
+    session = verify_session_token(cookie, settings.session_secret)
+    if session is None:
+        if path.startswith("/api/") or path.startswith("/auth/"):
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        return RedirectResponse(url="/login", status_code=302)
+
+    request.state.admin_user = session["u"]
+    request.state.csrf_token = session["csrf"]
+
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        provided_csrf = request.headers.get("X-CSRF-Token", "")
+        if not provided_csrf or not hmac.compare_digest(provided_csrf, session["csrf"]):
+            return JSONResponse({"detail": "CSRF token missing or invalid"}, status_code=403)
+
+    return await call_next(request)
 
 
 def _utcnow() -> datetime:
@@ -443,8 +533,84 @@ def _compute_trade_pnl(trade: Trade, current_ltp: Optional[float] = None) -> Opt
     return round(diff * trade.lots * trade.lot_size, 2)
 
 
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "login.html",
+        {"error": None, "market_open": is_market_open(), "market_label": market_status_label()},
+    )
+
+
+@app.post("/login")
+def login_submit(
+    request: Request,
+    username: str = Form(...),
+    password: str = Form(...),
+):
+    client_ip = request.client.host if request.client else "unknown"
+    locked, retry_after = login_limiter.is_locked(client_ip)
+    if locked:
+        mins = max(1, (retry_after + 59) // 60)
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {
+                "error": f"Too many failed login attempts. Try again in {mins} minute(s).",
+                "market_open": is_market_open(),
+                "market_label": market_status_label(),
+            },
+            status_code=429,
+        )
+
+    if not verify_admin_credentials(
+        username=username,
+        password=password,
+        expected_username=settings.admin_username,
+        password_hash=settings.admin_password_hash,
+    ):
+        login_limiter.record_failure(client_ip)
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {
+                "error": "Invalid username or password.",
+                "market_open": is_market_open(),
+                "market_label": market_status_label(),
+            },
+            status_code=401,
+        )
+
+    login_limiter.reset(client_ip)
+    signed, _ = create_session_token(username, settings.session_secret)
+    hostname = (request.url.hostname or "").lower()
+    is_local = hostname in ("localhost", "127.0.0.1", "testserver")
+
+    resp = RedirectResponse(url="/stocks", status_code=302)
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=signed,
+        max_age=SESSION_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="strict",
+        secure=not is_local,
+        path="/",
+    )
+    return resp
+
+
+@app.get("/logout")
+@app.post("/logout")
+def logout():
+    resp = RedirectResponse(url="/login", status_code=302)
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard_page(request: Request):
+    if not settings.legacy_pages_enabled:
+        return RedirectResponse(url="/stocks", status_code=302)
     return templates.TemplateResponse(
         request,
         "dashboard.html",
@@ -478,6 +644,9 @@ async def trades_page(
             return RedirectResponse(url=f"/?auth_error={quote(exc.message)}")
         return RedirectResponse(url="/?auth=ok")
 
+    if not settings.legacy_pages_enabled:
+        raise HTTPException(status_code=404, detail="Legacy page disabled.")
+
     return templates.TemplateResponse(
         request,
         "trades.html",
@@ -488,6 +657,82 @@ async def trades_page(
             "market_label": market_status_label(),
         },
     )
+
+
+@app.get("/agent", response_class=HTMLResponse)
+def agent_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "agent.html",
+        {
+            "active_page": "agent",
+            "trading_enabled": settings.trading_enabled,
+            "market_open": is_market_open(),
+            "market_label": market_status_label(),
+        },
+    )
+
+
+@app.get("/settings", response_class=HTMLResponse)
+def settings_page(request: Request, db: Session = Depends(get_db)):
+    status = get_token_status(db)
+    return templates.TemplateResponse(
+        request,
+        "settings.html",
+        {
+            "active_page": "settings",
+            "token_mode": status["mode"],
+            "analytics_masked": status["analytics_masked"],
+            "expires_at_ist": status["expires_at_ist"],
+            "needs_relogin": status["needs_relogin"],
+            "trading_enabled": settings.trading_enabled,
+            "market_open": is_market_open(),
+            "market_label": market_status_label(),
+        },
+    )
+
+
+@app.post("/api/settings/analytics-token")
+def api_save_analytics_token(
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+):
+    raw_token = str(payload.get("token") or "").strip()
+    if not raw_token:
+        raise HTTPException(status_code=400, detail="Analytics token cannot be empty.")
+    try:
+        masked = save_analytics_token(db, raw_token)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"saved": True, "masked": masked, "mode": "analytics"}
+
+
+@app.delete("/api/settings/analytics-token")
+def api_clear_analytics_token(db: Session = Depends(get_db)):
+    clear_analytics_token(db)
+    status = get_token_status(db)
+    return {"cleared": True, "mode": status["mode"], "needs_relogin": status["needs_relogin"]}
+
+
+@app.post("/api/settings/test-connection")
+async def api_test_connection(db: Session = Depends(get_db)):
+    active = get_active_token(db)
+    if not active["token"]:
+        return {
+            "ok": False,
+            "mode": active["mode"],
+            "error": "No active Upstox token. Save an Analytics Token or log in via Upstox OAuth.",
+            "ltp": {"allowed": False, "error": "No active token"},
+            "option_chain": {"allowed": False, "error": "No active token"},
+            "margin": {"allowed": False, "error": "No active token"},
+            "allowed_list": [],
+        }
+    result = await probe_token_capabilities(active["token"])
+    return {
+        "mode": active["mode"],
+        "expires_at_ist": active["expires_at_ist"],
+        **result,
+    }
 
 
 @app.get("/stocks", response_class=HTMLResponse)
@@ -501,6 +746,9 @@ def stocks_page(request: Request):
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
             "default_sell_scenario": settings.sell_scenario,
+            "default_min_ltp": settings.min_ltp,
+            "default_min_oi": settings.min_oi,
+            "default_stale_minutes": settings.stale_minutes,
             "hot_poll_seconds": settings.hot_poll_seconds,
             "warm_sweep_seconds": settings.warm_sweep_seconds,
             "market_open": is_market_open(),
@@ -511,11 +759,7 @@ def stocks_page(request: Request):
 
 @app.get("/health")
 def health():
-    return {
-        "status": "ok",
-        "market_open": is_market_open(),
-        "market_label": market_status_label(),
-    }
+    return {"status": "ok"}
 
 
 @app.get("/api/status")
@@ -639,10 +883,11 @@ def _build_options_response(
             side=norm_side,
             span_margin=margin,
         )
-        b_pct = break_even_pct(metrics["break_even"], effective_spot)
+        b_pct_raw = be_move_pct(r.option_type, metrics["break_even"], effective_spot)
+        b_pct = round(b_pct_raw, 2) if b_pct_raw is not None else None
         cls = classify_option(
-            b_pct,
-            metrics["roi_pct"],
+            b_pct_raw,
+            metrics["roi_pct_raw"],
             be_min=be_min,
             roi_min=roi_min,
             side=norm_side,
@@ -1029,6 +1274,9 @@ def auth_status(db: Session = Depends(get_db)):
         "connected": status["connected"],
         "token_date": status["token_date"],
         "needs_relogin": status["needs_relogin"],
+        "mode": status["mode"],
+        "expires_at_ist": status["expires_at_ist"],
+        "analytics_masked": status["analytics_masked"],
     }
 
 
@@ -1121,6 +1369,9 @@ async def ws_options(
     interval: int = Query(default=1, ge=1, le=60),
     db: Session = Depends(get_db),
 ):
+    if not _require_ws_session(websocket):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     current_expiry = expiry
     current_target = target_nifty
@@ -1182,6 +1433,9 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
                     spot_price=item.spot_price,
                     lot_size=item.lot_size,
                     instrument_key=item.instrument_key,
+                    oi=item.oi,
+                    volume=item.volume,
+                    last_trade_time=item.last_trade_time,
                     source=source,
                     updated_at=now,
                 )
@@ -1195,6 +1449,12 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
                 existing.lot_size = item.lot_size
             if item.instrument_key is not None:
                 existing.instrument_key = item.instrument_key
+            if item.oi is not None:
+                existing.oi = item.oi
+            if item.volume is not None:
+                existing.volume = item.volume
+            if item.last_trade_time is not None:
+                existing.last_trade_time = item.last_trade_time
             existing.source = source
             existing.updated_at = now
         count += 1
@@ -1214,6 +1474,12 @@ def _build_stock_options_response(
     option_type: Optional[str] = None,
     max_strike: Optional[float] = None,
     max_cost: Optional[float] = None,
+    min_ltp: float = settings.min_ltp,
+    min_oi: int = settings.min_oi,
+    stale_minutes: int = settings.stale_minutes,
+    include_charges: bool = False,
+    move_source: str = "fixed",
+    historical_moves: Optional[dict[str, Optional[float]]] = None,
     classification: Optional[str] = None,
     side: str = "BUY",
     sell_scenario: str = settings.sell_scenario,
@@ -1228,6 +1494,8 @@ def _build_stock_options_response(
     if norm_side not in ("BUY", "SELL"):
         raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'.")
     norm_scenario = _normalize_sell_scenario(sell_scenario)
+    norm_move_source = "historical" if (move_source or "").strip().lower() == "historical" else "fixed"
+    hist_map = historical_moves or {}
     margins_map = span_margins or {}
 
     db_symbols = list(
@@ -1279,7 +1547,7 @@ def _build_stock_options_response(
     now_utc = _utcnow()
     counts = {"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0}
     computed_rows: list[StockOptionRowComputed] = []
-    qualified_syms: set[str] = set()
+    qualified_best_roi: dict[str, float] = {}
 
     for r in rows_db:
         if search_term and search_term not in r.symbol.upper():
@@ -1288,25 +1556,48 @@ def _build_stock_options_response(
             continue
         if max_strike is not None and r.strike > max_strike:
             continue
+        if min_ltp > 0 and r.ltp is not None and r.ltp < min_ltp:
+            continue
+        if min_oi > 0 and r.oi is not None and r.oi < min_oi:
+            continue
+
+        ltt_utc: Optional[datetime] = None
+        if r.last_trade_time is not None:
+            ltt_utc = (
+                r.last_trade_time.replace(tzinfo=timezone.utc)
+                if r.last_trade_time.tzinfo is None
+                else r.last_trade_time.astimezone(timezone.utc)
+            )
+            if stale_minutes > 0 and (now_utc - ltt_utc) > timedelta(minutes=stale_minutes):
+                continue
 
         row_cost = (r.ltp * r.lot_size) if (r.ltp is not None and r.lot_size is not None and r.lot_size > 0) else None
         if max_cost is not None and (row_cost is None or row_cost > max_cost):
             continue
 
         effective_spot = spot_override if (selected_symbol and spot_override is not None) else r.spot_price
+        move_pct_used = default_move_pct
+        if norm_move_source == "historical" and hist_map.get(r.symbol) is not None:
+            move_pct_used = float(hist_map[r.symbol])  # type: ignore[arg-type]
+
         if selected_symbol and target_price is not None:
             row_target: Optional[float] = target_price
         elif effective_spot is not None:
             if norm_side == "SELL" and norm_scenario == "flat":
                 row_target = effective_spot
             else:
-                factor = 1.0 + (default_move_pct / 100.0) if r.option_type == "CE" else 1.0 - (default_move_pct / 100.0)
+                factor = 1.0 + (move_pct_used / 100.0) if r.option_type == "CE" else 1.0 - (move_pct_used / 100.0)
                 row_target = round(effective_spot * factor, 2)
         else:
             row_target = None
 
         no_data_reason: Optional[str] = None
         margin_source = "unavailable"
+        price_quality = "OK"
+        roi_warn = False
+        est_charges_val: Optional[float] = None
+        total_cost_charges: Optional[float] = None
+
         if r.lot_size is None or r.lot_size <= 0:
             be_val = None
             b_pct = None
@@ -1319,6 +1610,15 @@ def _build_stock_options_response(
             margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size, span_margin=raw_span)
             if norm_side == "BUY":
                 margin_source = "premium" if margin is not None else "unavailable"
+                if include_charges and margin is not None:
+                    est_charges_val = estimate_charges(
+                        margin,
+                        brokerage_per_order=settings.charges_brokerage_per_order,
+                        rate_pct=settings.charges_rate_pct,
+                    )
+                    if est_charges_val is not None:
+                        total_cost_charges = round(margin + est_charges_val, 2)
+                    margin_source = "estimate"
             else:
                 margin_source = "upstox" if margin is not None else "unavailable"
 
@@ -1333,28 +1633,42 @@ def _build_stock_options_response(
                 span_margin=margin,
             )
             be_val = metrics["break_even"]
-            b_pct = break_even_pct(be_val, effective_spot)
+            b_pct_raw = be_move_pct(r.option_type, be_val, effective_spot)
+            b_pct = round(b_pct_raw, 2) if b_pct_raw is not None else None
             roi_val = metrics["roi_pct"]
-            cls = classify_option(
-                b_pct,
-                roi_val,
-                be_min=be_min,
-                roi_min=roi_min,
-                side=norm_side,
-                margin=margin,
-            )
-            if cls == "NO DATA":
-                if norm_side == "SELL" and margin is None:
-                    no_data_reason = "margin pending" if margin_reason is None else margin_reason
-                elif r.ltp is None:
-                    no_data_reason = "LTP missing"
-                elif effective_spot is None:
-                    no_data_reason = "spot missing"
-                elif row_target is None:
-                    no_data_reason = "target missing"
+            roi_raw = metrics["roi_pct_raw"]
 
-        if cls == "QUALIFIED":
-            qualified_syms.add(r.symbol)
+            if is_price_suspect(r.option_type, r.strike, r.ltp, effective_spot):
+                price_quality = "SUSPECT"
+                cls = "NO DATA"
+                no_data_reason = "price below intrinsic (stale or mismatched)"
+            else:
+                cls = classify_option(
+                    b_pct_raw,
+                    roi_raw,
+                    be_min=be_min,
+                    roi_min=roi_min,
+                    side=norm_side,
+                    margin=margin,
+                )
+                if cls == "NO DATA":
+                    if norm_side == "SELL" and margin is None:
+                        no_data_reason = "margin pending" if margin_reason is None else margin_reason
+                    elif r.ltp is None:
+                        no_data_reason = "LTP missing"
+                    elif effective_spot is None:
+                        no_data_reason = "spot missing"
+                    elif row_target is None:
+                        no_data_reason = "target missing"
+
+            if roi_val is not None and roi_val > settings.roi_warn_pct:
+                roi_warn = True
+
+        if cls == "QUALIFIED" and price_quality == "OK":
+            prev = qualified_best_roi.get(r.symbol)
+            score = roi_val if roi_val is not None else -1e9
+            if prev is None or score > prev:
+                qualified_best_roi[r.symbol] = score
 
         updated_utc = (
             r.updated_at.replace(tzinfo=timezone.utc)
@@ -1382,6 +1696,14 @@ def _build_stock_options_response(
                 margin=margin,
                 margin_source=margin_source,
                 classification=cls,
+                price_quality=price_quality,
+                roi_warn=roi_warn,
+                oi=r.oi,
+                volume=r.volume,
+                last_trade_time=ltt_utc.strftime("%Y-%m-%dT%H:%M:%SZ") if ltt_utc else None,
+                est_charges=est_charges_val,
+                total_cost_with_charges=total_cost_charges,
+                move_pct_used=move_pct_used,
                 no_data_reason=no_data_reason,
                 target_used=row_target,
                 price_age_seconds=age_sec,
@@ -1389,7 +1711,11 @@ def _build_stock_options_response(
             )
         )
 
-    stock_poller.qualified_symbols = qualified_syms
+    # Cap qualified HOT symbols to top HOT_MAX_STOCKS ranked by best ROI
+    ranked_qualified = sorted(
+        qualified_best_roi.keys(), key=lambda s: qualified_best_roi[s], reverse=True
+    )
+    stock_poller.qualified_symbols = set(ranked_qualified[: max(0, settings.hot_max_stocks)])
     total_matching = len(computed_rows)
 
     sort_key = (sort or "classification").strip().lower()
@@ -1438,6 +1764,10 @@ def _build_stock_options_response(
         be_min=be_min,
         roi_min=roi_min,
         default_move_pct=default_move_pct,
+        roi_warn_pct=settings.roi_warn_pct,
+        include_charges=include_charges,
+        move_source=norm_move_source,
+        historical_moves_available=bool(token_status["token"]),
         side=norm_side,
         sell_scenario=norm_scenario,
         selected_symbol=selected_symbol,
@@ -1486,6 +1816,11 @@ async def _build_stock_options_response_with_margins(
     option_type: Optional[str] = None,
     max_strike: Optional[float] = None,
     max_cost: Optional[float] = None,
+    min_ltp: float = settings.min_ltp,
+    min_oi: int = settings.min_oi,
+    stale_minutes: int = settings.stale_minutes,
+    include_charges: bool = False,
+    move_source: str = "fixed",
     classification: Optional[str] = None,
     side: str = "BUY",
     sell_scenario: str = settings.sell_scenario,
@@ -1495,10 +1830,17 @@ async def _build_stock_options_response_with_margins(
     page_size: int = 50,
 ) -> StockOptionsResponse:
     norm_side = side.strip().upper()
+    norm_move_source = "historical" if (move_source or "").strip().lower() == "historical" else "fixed"
     span_margins: dict[str, Optional[float]] = {}
     margin_reason: Optional[str] = None
+    historical_moves: dict[str, Optional[float]] = {}
 
-    if norm_side == "SELL":
+    status = get_token_status(db)
+    need_preview = (norm_side == "SELL") or (norm_move_source == "historical") or (
+        is_market_open() and bool(status["token"]) and not status["needs_relogin"]
+    )
+
+    if need_preview:
         # Preview ONLY the current page (page_size <= 200), never the whole universe
         preview = _build_stock_options_response(
             db=db,
@@ -1512,7 +1854,12 @@ async def _build_stock_options_response_with_margins(
             option_type=option_type,
             max_strike=max_strike,
             max_cost=max_cost,
-            classification=None,
+            min_ltp=min_ltp,
+            min_oi=min_oi,
+            stale_minutes=stale_minutes,
+            include_charges=include_charges,
+            move_source="fixed",
+            classification=None if norm_side == "SELL" else classification,
             side=side,
             sell_scenario=sell_scenario,
             search=search,
@@ -1520,17 +1867,57 @@ async def _build_stock_options_response_with_margins(
             page=page,
             page_size=page_size,
         )
-        items = [
-            (r.instrument_key, r.lot_size)
-            for r in preview.rows
-            if r.instrument_key and r.lot_size and r.lot_size > 0
-        ]
-        status = get_token_status(db)
-        span_margins, margin_reason = await _resolve_sell_margins_for_items(
-            status["token"], status["needs_relogin"], items
-        )
-        if not span_margins and margin_reason is None and items:
-            margin_reason = "Margin API failed"
+
+        # Page-only OI / volume / last_trade_time enrichment when missing
+        if is_market_open() and status["token"] and not status["needs_relogin"]:
+            missing_quote_keys = [
+                r.instrument_key
+                for r in preview.rows
+                if r.instrument_key and r.oi is None
+            ]
+            if missing_quote_keys:
+                quotes = await fetch_quotes_batch(status["token"], missing_quote_keys)
+                if quotes:
+                    quote_upserts = []
+                    for r in preview.rows:
+                        q = quotes.get(r.instrument_key or "")
+                        if q:
+                            quote_upserts.append(
+                                StockOptionRowIn(
+                                    symbol=r.symbol,
+                                    expiry=r.expiry,
+                                    strike=r.strike,
+                                    option_type=r.option_type,
+                                    ltp=q.get("ltp"),
+                                    oi=q.get("oi"),
+                                    volume=q.get("volume"),
+                                    last_trade_time=q.get("last_trade_time"),
+                                    instrument_key=r.instrument_key,
+                                )
+                            )
+                    if quote_upserts:
+                        _upsert_stock_rows(db, quote_upserts, source="upstox")
+
+        if norm_move_source == "historical" and status["token"] and not status["needs_relogin"]:
+            page_symbols = list({r.symbol for r in preview.rows})
+            for sym in page_symbols:
+                entry = stock_poller.universe.stocks.get(sym)
+                if entry and entry.eq_instrument_key:
+                    historical_moves[sym] = await fetch_typical_monthly_move(
+                        status["token"], entry.eq_instrument_key
+                    )
+
+        if norm_side == "SELL":
+            items = [
+                (r.instrument_key, r.lot_size)
+                for r in preview.rows
+                if r.instrument_key and r.lot_size and r.lot_size > 0
+            ]
+            span_margins, margin_reason = await _resolve_sell_margins_for_items(
+                status["token"], status["needs_relogin"], items
+            )
+            if not span_margins and margin_reason is None and items:
+                margin_reason = "Margin API failed"
 
     return _build_stock_options_response(
         db=db,
@@ -1544,6 +1931,12 @@ async def _build_stock_options_response_with_margins(
         option_type=option_type,
         max_strike=max_strike,
         max_cost=max_cost,
+        min_ltp=min_ltp,
+        min_oi=min_oi,
+        stale_minutes=stale_minutes,
+        include_charges=include_charges,
+        move_source=norm_move_source,
+        historical_moves=historical_moves,
         classification=classification,
         side=side,
         sell_scenario=sell_scenario,
@@ -1568,6 +1961,11 @@ async def get_stock_options(
     option_type: Optional[str] = Query(default=None),
     max_strike: Optional[float] = Query(default=None, gt=0),
     max_cost: Optional[float] = Query(default=None, ge=0),
+    min_ltp: float = Query(default=settings.min_ltp, ge=0),
+    min_oi: int = Query(default=settings.min_oi, ge=0),
+    stale_minutes: int = Query(default=settings.stale_minutes, ge=0),
+    include_charges: bool = Query(default=False),
+    move_source: str = Query(default="fixed"),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
     sell_scenario: str = Query(default=settings.sell_scenario),
@@ -1589,6 +1987,11 @@ async def get_stock_options(
         option_type=option_type,
         max_strike=max_strike,
         max_cost=max_cost,
+        min_ltp=min_ltp,
+        min_oi=min_oi,
+        stale_minutes=stale_minutes,
+        include_charges=include_charges,
+        move_source=move_source,
         classification=classification,
         side=side,
         sell_scenario=sell_scenario,
@@ -1685,6 +2088,11 @@ async def ws_stocks(
     option_type: Optional[str] = Query(default=None),
     max_strike: Optional[float] = Query(default=None),
     max_cost: Optional[float] = Query(default=None),
+    min_ltp: float = Query(default=settings.min_ltp),
+    min_oi: int = Query(default=settings.min_oi),
+    stale_minutes: int = Query(default=settings.stale_minutes),
+    include_charges: bool = Query(default=False),
+    move_source: str = Query(default="fixed"),
     classification: Optional[str] = Query(default=None),
     side: str = Query(default="BUY"),
     sell_scenario: str = Query(default=settings.sell_scenario),
@@ -1695,6 +2103,9 @@ async def ws_stocks(
     interval: int = Query(default=1, ge=1, le=60),
     db: Session = Depends(get_db),
 ):
+    if not _require_ws_session(websocket):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     current_side = side if side.strip().upper() in ("BUY", "SELL") else "BUY"
     try:
@@ -1712,6 +2123,11 @@ async def ws_stocks(
                 option_type=option_type,
                 max_strike=max_strike,
                 max_cost=max_cost,
+                min_ltp=min_ltp,
+                min_oi=min_oi,
+                stale_minutes=stale_minutes,
+                include_charges=include_charges,
+                move_source=move_source,
                 classification=classification,
                 side=current_side,
                 sell_scenario=sell_scenario,

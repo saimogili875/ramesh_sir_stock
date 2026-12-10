@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="csrf-token" content="{{ csrf_token(request) }}" />
   <title>{% block title %}Nifty Options Dashboard{% endblock %}</title>
   <link rel="stylesheet" href="/static/style.css?v={{ asset_v('style.css') }}" />
   {% block head_extra %}{% endblock %}
@@ -11,7 +12,7 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <span class="brand-title">Nifty Options</span>
+        <span class="brand-title">{% block brand_title %}Nifty Options{% endblock %}</span>
         <span
           id="market-badge"
           class="badge {{ 'badge-open' if market_open else 'badge-closed' }}"
@@ -19,11 +20,14 @@
           {{ market_label }}
         </span>
       </div>
+      {% if active_page != 'login' %}
       <nav class="nav-links">
-        <a href="/" class="nav-link {{ 'active' if active_page == 'dashboard' else '' }}">Nifty Chain</a>
-        <a href="/stocks" class="nav-link {{ 'active' if active_page == 'stocks' else '' }}">Stock Screener</a>
-        <a href="/trades" class="nav-link {{ 'active' if active_page == 'trades' else '' }}">Trade Journal</a>
+        <a href="/stocks" class="nav-link {{ 'active' if active_page == 'stocks' else '' }}">Stocks</a>
+        <a href="/agent" class="nav-link {{ 'active' if active_page == 'agent' else '' }}">Agent</a>
+        <a href="/settings" class="nav-link {{ 'active' if active_page == 'settings' else '' }}">Settings</a>
+        <a href="/logout" class="nav-link">Logout</a>
       </nav>
+      {% endif %}
     </div>
   </header>
 
@@ -32,6 +36,7 @@
     {% block content %}{% endblock %}
   </main>
 
+  <script src="/static/csrf.js?v={{ asset_v('csrf.js') }}"></script>
   {% block scripts %}{% endblock %}
 </body>
 </html>
