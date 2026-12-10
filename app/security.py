@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import secrets
 import time
 from typing import Optional
@@ -11,10 +12,12 @@ import bcrypt
 from cryptography.fernet import Fernet, InvalidToken
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
+logger = logging.getLogger(__name__)
+
 SESSION_COOKIE_NAME = "nifty_admin_session"
 SESSION_MAX_AGE_SECONDS = 12 * 3600  # 12 hours
 LOGIN_MAX_ATTEMPTS = 5
-LOGIN_WINDOW_SECONDS = 15 * 60  # 15 minutes
+LOGIN_WINDOW_SECONDS = 10 * 60  # 10 minutes
 
 _INSECURE_SECRETS = {
     "",
@@ -36,6 +39,41 @@ def validate_session_secret(secret: str) -> None:
         )
 
 
+def verify_admin_credentials_with_reason(
+    username: str,
+    password: str,
+    expected_username: str,
+    password_hash: str,
+) -> tuple[bool, Optional[str]]:
+    """Verify admin username and bcrypt hash, returning (ok, failure_reason)."""
+    clean_user = (username or "").strip()
+    clean_expected = (expected_username or "").strip()
+    clean_hash = (password_hash or "").strip().strip('"').strip("'").strip()
+
+    if not clean_expected or not secrets.compare_digest(
+        clean_user.encode("utf-8"), clean_expected.encode("utf-8")
+    ):
+        return False, "unknown user"
+
+    if not clean_hash:
+        logger.warning("ADMIN_PASSWORD_HASH is not configured")
+        return False, "missing password hash"
+
+    if not clean_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        logger.warning("ADMIN_PASSWORD_HASH is not a valid bcrypt hash")
+        return False, "invalid hash format"
+
+    try:
+        pw_ok = bcrypt.checkpw((password or "").encode("utf-8"), clean_hash.encode("utf-8"))
+    except ValueError:
+        logger.warning("ADMIN_PASSWORD_HASH is not a valid bcrypt hash")
+        return False, "invalid hash format"
+
+    if not pw_ok:
+        return False, "wrong password"
+    return True, None
+
+
 def verify_admin_credentials(
     username: str,
     password: str,
@@ -43,14 +81,13 @@ def verify_admin_credentials(
     password_hash: str,
 ) -> bool:
     """Verify admin username and bcrypt password hash in constant time."""
-    if not password_hash or not expected_username:
-        return False
-    user_ok = hmac.compare_digest(username.encode("utf-8"), expected_username.encode("utf-8"))
-    try:
-        pw_ok = bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
-    except ValueError:
-        pw_ok = False
-    return bool(user_ok and pw_ok)
+    ok, _ = verify_admin_credentials_with_reason(
+        username=username,
+        password=password,
+        expected_username=expected_username,
+        password_hash=password_hash,
+    )
+    return ok
 
 
 def create_session_token(username: str, secret: str) -> tuple[str, str]:

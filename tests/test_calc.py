@@ -218,3 +218,18 @@ def test_suspect_price_below_intrinsic_and_charges():
     assert is_price_suspect("CE", 1120.0, 155.0, 1272.0) is False
     assert estimate_charges(22500.0, brokerage_per_order=20.0, rate_pct=0.1) == 42.50
 
+
+def test_beyond_be_target_and_thin_edge_boundary():
+    from app.calc import beyond_be_target, is_thin_edge
+
+    # CE: be + spot * 5%
+    assert beyond_be_target("CE", 2600.0, 2500.0, extra_pct=5.0) == pytest.approx(2725.0)
+    # PE: be - spot * 5%
+    assert beyond_be_target("PE", 2400.0, 2500.0, extra_pct=5.0) == pytest.approx(2275.0)
+
+    # Thin-edge boundary: >= 0.9 * default_move_pct (15 * 0.9 = 13.5)
+    assert is_thin_edge(13.5, 15.0) is True
+    assert is_thin_edge(13.49, 15.0) is False
+    assert is_thin_edge(-2.0, 15.0) is False
+
+

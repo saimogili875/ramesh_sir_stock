@@ -252,6 +252,27 @@ def estimate_charges(
     return round(brokerage_per_order + (amount * rate_pct / 100.0), 2)
 
 
+def beyond_be_target(
+    option_type: str,
+    be: Optional[float],
+    spot: Optional[float],
+    extra_pct: float = 5.0,
+) -> Optional[float]:
+    """Return target price placed beyond break-even by extra_pct of spot in buyer's favour."""
+    if be is None or spot is None or spot <= 0:
+        return None
+    opt = _normalize_option_type(option_type)
+    delta = spot * (extra_pct / 100.0)
+    return be + delta if opt == "CE" else be - delta
+
+
+def is_thin_edge(be_pct: Optional[float], default_move_pct: float) -> bool:
+    """Return True in fixed-move mode when BE % is within 10% of the assumed move."""
+    if be_pct is None or default_move_pct <= 0:
+        return False
+    return be_pct >= 0.9 * default_move_pct
+
+
 def classify_option(
     be_pct: Optional[float],
     roi_pct: Optional[float],

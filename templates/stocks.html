@@ -48,6 +48,19 @@
     </label>
 
     <label class="field">
+      <span>Target mode</span>
+      <select id="stock-target-mode">
+        <option value="fixed" selected>Fixed move from spot</option>
+        <option value="beyond_be">Beyond break-even</option>
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Extra move beyond BE %</span>
+      <input id="stock-extra-move" type="number" step="0.5" min="0" value="{{ default_extra_move_pct }}" />
+    </label>
+
+    <label class="field">
       <span>Move source</span>
       <select id="stock-move-source">
         <option value="fixed" selected>Fixed %</option>
@@ -154,11 +167,13 @@
 
   <div class="meta-strip">
     <span id="stock-status-line">Loaded 0 of 0 F&amp;O stocks | Last fetch — | Hot: 0 stocks @{{ hot_poll_seconds|int }}s | Others @{{ warm_sweep_seconds|int }}s</span>
+    <span id="stock-instruments-date" class="muted small-text">Instruments updated —</span>
     <span id="stock-throttled-badge" class="badge badge-closed hidden">Throttled</span>
     <span id="stock-delayed-badge" class="badge badge-closed hidden">Update delayed</span>
     <span id="stock-sell-scenario-note" class="muted hidden">SELL scenario: Stays flat</span>
     <span id="stock-shortlist-line" class="summary-bar">0 contracts shortlisted from 0</span>
     <span id="stock-closed-note" class="muted hidden">Market closed, showing last saved data</span>
+    <span id="stock-incomplete-note" class="badge badge-partial hidden"></span>
   </div>
 </section>
 
@@ -238,7 +253,7 @@
       <button type="button" class="chip" data-class="REJECTED">Rejected</button>
     </div>
     <div id="stock-class-summary" class="summary-bar">
-      0 Qualified / 0 Partial / 0 Rejected
+      0 Qualified / 0 Partial / 0 Rejected / 0 No data
     </div>
   </div>
   <div class="table-wrap">
@@ -247,27 +262,34 @@
         <tr>
           <th>Stock</th>
           <th>Expiry</th>
+          <th class="num">Spot</th>
           <th class="num">Strike</th>
           <th>CE/PE</th>
           <th class="num">LTP</th>
           <th class="num">BE</th>
           <th class="num" title="Move needed to break even. Negative = already in the money.">BE %</th>
-          <th id="stock-th-roi" class="num" title="Estimated return if the stock reaches the target price at expiry. Ignores time value, brokerage and taxes.">ROI % @ target</th>
-          <th id="stock-th-margin" class="num">Cost (premium x lot)</th>
+          <th id="stock-th-roi" class="num" title="ROI = (value at target - LTP) / LTP. Value at target = intrinsic value only.">ROI % @ target</th>
+          <th class="num" title="(value at target - LTP) * lot size">Profit @ target (₹)</th>
+          <th id="stock-th-margin" class="num" title="Maximum loss for a buyer">Cost (premium x lot)</th>
           <th>Class</th>
         </tr>
       </thead>
       <tbody id="stock-tbody">
         <tr>
-          <td colspan="10" class="empty-cell">Loading instruments...</td>
+          <td colspan="12" class="empty-cell">Loading instruments...</td>
         </tr>
       </tbody>
     </table>
   </div>
 
   <div class="pager-bar">
-    <div id="stock-spot-note" class="muted small-text">
-      Spot as of —
+    <div>
+      <div id="stock-spot-note" class="muted small-text">
+        Spot as of —
+      </div>
+      <div id="stock-poller-footer" class="muted small-text" style="margin-top:0.2rem;">
+        Poller: stopped
+      </div>
     </div>
     <div class="action-group" style="align-items:center;">
       <label class="small-text muted" style="display:inline-flex;align-items:center;gap:0.35rem;">

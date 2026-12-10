@@ -197,6 +197,9 @@ def test_playwright_buy_labels_and_delayed_badge(monkeypatch):
             assert "F&O Stocks" in page.locator(".brand-title").text_content()
             assert "ROI % @ target" in page.locator("#stock-th-roi").text_content()
             assert "Cost (premium x lot)" in page.locator("#stock-th-margin").text_content()
+            assert "Spot" in page.locator("table.option-table thead").text_content()
+            assert "Profit @ target" in page.locator("table.option-table thead").text_content()
+            assert page.locator("#stock-target-mode").count() == 1
 
             browser.close()
             assert page_errors == []
@@ -206,3 +209,103 @@ def test_playwright_buy_labels_and_delayed_badge(monkeypatch):
         server.should_exit = True
         thread.join(timeout=3)
         app.dependency_overrides.clear()
+
+
+def test_target_2_decimals_profit_beyond_be_thin_edge_and_counts(client: TestClient):
+    from app.calc import roi_percent, value_at_target
+
+    # spot=2604.92 -> 15% up = 2995.658 -> rounded to 2995.66 (exact 2-decimal target_used)
+    # CE strike=2800, ltp=100, lot=500 -> BE=2900 -> BE% = (2900-2604.92)/2604.92*100 = 11.33%
+    # PE strike=2300, ltp=80, lot=500 -> BE=2220 -> BE% = (2604.92-2220)/2604.92*100 = 14.78% (>= 0.9*15 = 13.5 -> thin_edge!)
+    # Missing lot row -> NO DATA
+    client.post(
+        "/api/stocks/manual",
+        json=[
+            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 2800, "option_type": "CE", "ltp": 100.0, "spot_price": 2604.92, "lot_size": 500},
+            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 2300, "option_type": "PE", "ltp": 80.0, "spot_price": 2604.92, "lot_size": 500},
+            {"symbol": "INFY", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 30.0, "spot_price": 1400.0, "lot_size": None},
+        ],
+    )
+
+    fixed = client.get(
+        "/api/stocks/options",
+        params={"expiry": "2026-12-31", "default_move_pct": 15, "target_mode": "fixed"},
+    ).json()
+    assert fixed["total_matching"] == 3
+    assert sum(fixed["counts"].values()) == fixed["total_matching"]
+    assert fixed["counts"]["NO DATA"] == 1
+
+    by_key = {(r["symbol"], r["option_type"]): r for r in fixed["rows"]}
+    ce = by_key[("TCS", "CE")]
+    pe = by_key[("TCS", "PE")]
+    assert ce["target_used"] == 2995.66
+    expected_ce_roi = roi_percent(ce["ltp"], value_at_target("CE", ce["strike"], ce["target_used"]))
+    assert ce["roi_pct"] == expected_ce_roi
+    assert ce["profit_at_target"] == round((value_at_target("CE", ce["strike"], ce["target_used"]) - ce["ltp"]) * 500, 2)
+    assert pe["profit_at_target"] == round((value_at_target("PE", pe["strike"], pe["target_used"]) - pe["ltp"]) * 500, 2)
+    assert ce["thin_edge"] is False
+    assert pe["thin_edge"] is True
+
+    # Beyond-BE mode: ROI is independent of default_move_pct
+    b1 = client.get(
+        "/api/stocks/options",
+        params={"expiry": "2026-12-31", "default_move_pct": 10, "target_mode": "beyond_be", "extra_move_pct": 5},
+    ).json()
+    b2 = client.get(
+        "/api/stocks/options",
+        params={"expiry": "2026-12-31", "default_move_pct": 30, "target_mode": "beyond_be", "extra_move_pct": 5},
+    ).json()
+    r1 = {(r["symbol"], r["option_type"]): r["roi_pct"] for r in b1["rows"]}
+    r2 = {(r["symbol"], r["option_type"]): r["roi_pct"] for r in b2["rows"]}
+    assert r1 == r2
+
+
+def test_data_incomplete_and_poller_exception_recording(client: TestClient, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    # 2026-12-10 is Thursday; 14:08 IST fetch checked at 16:00 IST after close -> incomplete
+    fetch_1408 = datetime(2026, 12, 10, 14, 8, tzinfo=ist).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    incomplete, msg = main_module._check_data_incomplete(fetch_1408, now_ist=datetime(2026, 12, 10, 16, 0, tzinfo=ist))
+    assert incomplete is True
+    assert "Data incomplete: last fetch 14:08 IST, market closed at 15:30" == msg
+
+    # Poller catches unexpected exception, records last_error, and does not crash
+    import asyncio
+    from app.instruments import StockContract, StockUniverse, StockUniverseEntry
+
+    stock_poller.universe = StockUniverse(
+        stocks={
+            "TCS": StockUniverseEntry(
+                symbol="TCS",
+                eq_instrument_key="NSE_EQ|INE467B01029",
+                lot_size=175,
+                contracts_by_expiry={
+                    "2026-12-31": [StockContract("TCS", "2026-12-31", 4000.0, "CE", "NSE_FO|1", 175)]
+                },
+                strikes_by_expiry={"2026-12-31": [4000.0]},
+            )
+        },
+        expiries=["2026-12-31"],
+        nearest_expiry="2026-12-31",
+    )
+    stock_poller.visible_symbols = {"TCS"}
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
+    monkeypatch.setattr(main_module, "get_token_status", lambda db: {"token": "tok", "needs_relogin": False, "mode": "analytics"})
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom-network")
+
+    monkeypatch.setattr(main_module, "fetch_ltp_batch", boom)
+    db = main_module._open_db_session()
+    try:
+        asyncio.run(main_module.poll_stocks_once(db))
+    finally:
+        main_module._close_db_session(db)
+
+    assert stock_poller.last_error == "boom-network"
+    assert stock_poller.poller_reason == "exception"
+    assert stock_poller.last_error_time is not None
+    status = client.get("/api/status").json()
+    assert status["last_error"] == "boom-network"
+    assert status["poller_reason"] == "exception"

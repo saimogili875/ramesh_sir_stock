@@ -11,6 +11,8 @@
   const targetHint = document.getElementById("stock-target-hint");
   const resetTargetLink = document.getElementById("stock-reset-target");
   const defaultMoveInput = document.getElementById("stock-default-move");
+  const targetModeSelect = document.getElementById("stock-target-mode");
+  const extraMoveInput = document.getElementById("stock-extra-move");
   const moveSourceSelect = document.getElementById("stock-move-source");
   const moveHistOpt = document.getElementById("stock-move-hist-opt");
   const maxStrikeInput = document.getElementById("stock-max-strike");
@@ -39,11 +41,14 @@
   const marketBadge = document.getElementById("market-badge");
 
   const statusLine = document.getElementById("stock-status-line");
+  const instrumentsDateEl = document.getElementById("stock-instruments-date");
   const throttledBadge = document.getElementById("stock-throttled-badge");
   const delayedBadge = document.getElementById("stock-delayed-badge");
   const shortlistLine = document.getElementById("stock-shortlist-line");
   const spotNote = document.getElementById("stock-spot-note");
+  const pollerFooter = document.getElementById("stock-poller-footer");
   const closedNote = document.getElementById("stock-closed-note");
+  const incompleteNote = document.getElementById("stock-incomplete-note");
   const classSummary = document.getElementById("stock-class-summary");
 
   const pageSizeSelect = document.getElementById("stock-page-size");
@@ -187,6 +192,8 @@
     if (searchInput.value.trim()) params.set("search", searchInput.value.trim());
     if (expirySelect.value) params.set("expiry", expirySelect.value);
     if (defaultMoveInput.value !== "") params.set("default_move_pct", defaultMoveInput.value);
+    if (targetModeSelect) params.set("target_mode", targetModeSelect.value || "fixed");
+    if (extraMoveInput && extraMoveInput.value !== "") params.set("extra_move_pct", extraMoveInput.value);
     if (moveSourceSelect) params.set("move_source", moveSourceSelect.value || "fixed");
     if (maxStrikeInput.value) params.set("max_strike", maxStrikeInput.value);
     if (maxCostInput.value) params.set("max_cost", maxCostInput.value);
@@ -286,7 +293,7 @@
     const { rowClass, badgeClass } = classificationMeta(row.classification);
     if (tr.className !== rowClass) tr.className = rowClass;
 
-    while (tr.children.length < 10) {
+    while (tr.children.length < 12) {
       tr.appendChild(document.createElement("td"));
     }
     const cells = tr.children;
@@ -312,50 +319,73 @@
 
     // 1: Expiry
     setCellText(cells[1], row.expiry, "");
-    // 2: SP
-    setCellText(cells[2], fmtInt(row.strike), "num");
-    // 3: CE/PE
-    setCellText(cells[3], row.option_type, "");
-    // 4: LTP
-    setCellText(cells[4], fmtNum(row.ltp, 2), "num");
-    // 5: BE
-    setCellText(cells[5], fmtNum(row.break_even, 2), "num");
-    // 6: Signed BE % + tooltip
+    // 2: Spot
+    setCellText(cells[2], fmtNum(row.spot_price, 2), "num");
+    // 3: Strike
+    setCellText(cells[3], fmtInt(row.strike), "num");
+    // 4: CE/PE
+    setCellText(cells[4], row.option_type, "");
+    // 5: LTP
+    setCellText(cells[5], fmtNum(row.ltp, 2), "num");
+    // 6: BE
+    setCellText(cells[6], fmtNum(row.break_even, 2), "num");
+    // 7: Signed BE % + tooltip
     let beText = "—";
     if (row.be_pct !== null && row.be_pct !== undefined) {
       const sign = row.be_pct > 0 ? "+" : "";
       beText = `${sign}${fmtNum(row.be_pct, 2)}%`;
     }
-    setCellText(cells[6], beText, "num");
-    cells[6].title = "Move needed to break even. Negative = already in the money.";
+    setCellText(cells[7], beText, "num");
+    cells[7].title = "Move needed to break even. Negative = already in the money.";
 
-    // 7: ROI % + target subtitle + Unrealistic target tag (XSS-safe)
+    // 8: ROI % + exact 2-decimal target subtitle + Unrealistic target / Thin edge tags (XSS-safe)
     const roiClass =
       row.roi_pct === null || row.roi_pct === undefined
         ? "num"
         : row.roi_pct >= 0
         ? "num pos"
         : "num neg";
-    cells[7].className = roiClass;
-    cells[7].textContent = "";
+    cells[8].className = roiClass;
+    cells[8].textContent = "";
     const roiMain = document.createElement("div");
     roiMain.textContent =
       row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 1) + "%" : "—";
-    cells[7].appendChild(roiMain);
+    cells[8].appendChild(roiMain);
     if (row.target_used !== null && row.target_used !== undefined) {
       const tSub = document.createElement("div");
       tSub.className = "muted small-text";
-      tSub.textContent = `target ${fmtInt(Math.round(row.target_used))}`;
-      cells[7].appendChild(tSub);
+      tSub.textContent = `target ${fmtNum(row.target_used, 2)}`;
+      cells[8].appendChild(tSub);
     }
     if (row.roi_warn) {
       const warnTag = document.createElement("span");
       warnTag.className = "badge badge-partial";
       warnTag.textContent = "Unrealistic target";
-      cells[7].appendChild(warnTag);
+      cells[8].appendChild(warnTag);
+    }
+    if (row.thin_edge) {
+      const thinTag = document.createElement("span");
+      thinTag.className = "badge badge-partial";
+      thinTag.style.marginLeft = row.roi_warn ? "0.25rem" : "0";
+      thinTag.textContent = "Thin edge";
+      thinTag.title = "ROI here comes almost entirely from the assumed move";
+      cells[8].appendChild(thinTag);
     }
 
-    // 8: Cost / Margin + lot size subtitle + est. charges + tooltip (XSS-safe)
+    // 9: Profit @ target (Rs)
+    const profClass =
+      row.profit_at_target === null || row.profit_at_target === undefined
+        ? "num"
+        : row.profit_at_target >= 0
+        ? "num pos"
+        : "num neg";
+    const profText =
+      row.profit_at_target !== null && row.profit_at_target !== undefined
+        ? (row.profit_at_target >= 0 ? "₹" : "-₹") + fmtNum(Math.abs(row.profit_at_target), 2)
+        : "—";
+    setCellText(cells[9], profText, profClass);
+
+    // 10: Cost / Margin + lot size subtitle + est. charges + tooltip (XSS-safe)
     let marginText = "—";
     if (row.margin !== null && row.margin !== undefined) {
       const displayVal =
@@ -369,11 +399,11 @@
           ? "Fetching margin..."
           : `Needs Upstox margin (${row.no_data_reason || "unavailable"})`;
     }
-    cells[8].className = "num";
-    cells[8].textContent = "";
+    cells[10].className = "num";
+    cells[10].textContent = "";
     const marginMain = document.createElement("div");
     marginMain.textContent = marginText;
-    cells[8].appendChild(marginMain);
+    cells[10].appendChild(marginMain);
     if (row.lot_size !== null && row.lot_size !== undefined) {
       const lotSub = document.createElement("div");
       lotSub.className = "muted small-text";
@@ -381,32 +411,35 @@
         row.est_charges !== null && row.est_charges !== undefined
           ? `lot ${fmtInt(row.lot_size)} (+₹${fmtNum(row.est_charges, 2)} est.)`
           : `lot ${fmtInt(row.lot_size)}`;
-      cells[8].appendChild(lotSub);
+      cells[10].appendChild(lotSub);
     }
-    const marginTip = `Margin source: ${row.margin_source || "unavailable"}`;
-    if (cells[8].title !== marginTip) cells[8].title = marginTip;
+    const marginTip =
+      selectedSide === "BUY"
+        ? `Maximum loss for a buyer (source: ${row.margin_source || "premium"})`
+        : `Margin source: ${row.margin_source || "unavailable"}`;
+    if (cells[10].title !== marginTip) cells[10].title = marginTip;
 
-    // 9: Class + optional Check price badge + no_data_reason (XSS-safe)
-    cells[9].className = "";
-    cells[9].textContent = "";
+    // 11: Class + optional Check price badge + no_data_reason (XSS-safe)
+    cells[11].className = "";
+    cells[11].textContent = "";
     const badge = document.createElement("span");
     badge.className = `badge ${badgeClass}`;
     badge.textContent = row.classification;
-    cells[9].appendChild(badge);
+    cells[11].appendChild(badge);
 
     if (row.price_quality === "SUSPECT") {
       const suspectBadge = document.createElement("span");
       suspectBadge.className = "badge badge-partial";
       suspectBadge.style.marginLeft = "0.35rem";
       suspectBadge.textContent = "Check price";
-      cells[9].appendChild(suspectBadge);
+      cells[11].appendChild(suspectBadge);
     }
 
     if (row.no_data_reason) {
       const reasonEl = document.createElement("div");
       reasonEl.className = "muted small-text no-data-reason";
       reasonEl.textContent = row.no_data_reason;
-      cells[9].appendChild(reasonEl);
+      cells[11].appendChild(reasonEl);
     }
   }
 
@@ -432,7 +465,7 @@
       tbody.innerHTML = "";
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 10;
+      td.colSpan = 12;
       td.className = "empty-cell";
       td.textContent = emptyStateMessage(data);
       tr.appendChild(td);
@@ -497,10 +530,11 @@
       thRoi.textContent = isSell ? "ROI % (on margin)" : "ROI % @ target";
       thRoi.title = isSell
         ? "Return on blocked SELL margin at target price"
-        : "Estimated return if the stock reaches the target price at expiry. Ignores time value, brokerage and taxes.";
+        : "ROI = (value at target - LTP) / LTP. Value at target = intrinsic value only.";
     }
     if (thMargin) {
       thMargin.textContent = isSell ? "Margin (blocked)" : "Cost (premium x lot)";
+      thMargin.title = isSell ? "Blocked SPAN + exposure margin" : "Maximum loss for a buyer";
     }
     if (moveHistOpt) {
       const avail = Boolean(data.historical_moves_available);
@@ -523,7 +557,7 @@
     renderExpiries(data.expiries, data.selected_expiry);
 
     const counts = data.counts || {};
-    classSummary.textContent = `${counts.QUALIFIED || 0} Qualified / ${counts.PARTIAL || 0} Partial / ${counts.REJECTED || 0} Rejected`;
+    classSummary.textContent = `${counts.QUALIFIED || 0} Qualified / ${counts.PARTIAL || 0} Partial / ${counts.REJECTED || 0} Rejected / ${counts["NO DATA"] || 0} No data`;
 
     const shownTotal = data.total_rows ?? (data.rows || []).length;
     const totalMatching = data.total_matching ?? shownTotal;
@@ -538,6 +572,22 @@
     const hotSec = Math.round(data.hot_poll_seconds || 1);
     const warmSec = Math.round(data.warm_sweep_seconds || 10);
     statusLine.textContent = `Loaded ${data.stocks_loaded || 0} of ${data.stocks_total || 0} F&O stocks | Last fetch ${fetchIst} | Hot: ${data.hot_count || 0} stocks @${hotSec}s | Others @${warmSec}s`;
+
+    if (instrumentsDateEl) {
+      instrumentsDateEl.textContent = `Instruments updated ${fmtIST(data.instruments_updated_at)}`;
+    }
+    if (incompleteNote) {
+      incompleteNote.classList.toggle("hidden", !data.data_incomplete);
+      incompleteNote.textContent = data.data_incomplete_message || "";
+    }
+    if (pollerFooter) {
+      const pState = data.poller_state || "stopped";
+      const pReason = data.poller_reason ? ` (${data.poller_reason})` : "";
+      const pErr = data.poller_last_error
+        ? ` | Last error: ${data.poller_last_error} @ ${fmtIST(data.poller_last_error_time)}`
+        : "";
+      pollerFooter.textContent = `Poller: ${pState}${pReason}${pErr}`;
+    }
 
     // Delayed badge based strictly on server-side last_fetch_time (never rows[0])
     if (data.last_fetch_time) {
@@ -721,11 +771,19 @@
     });
   }
 
+  if (targetModeSelect) {
+    targetModeSelect.addEventListener("change", () => {
+      currentPage = 1;
+      applyAndReconnect();
+    });
+  }
+
   [
     searchInput,
     spotInput,
     targetInput,
     defaultMoveInput,
+    extraMoveInput,
     maxStrikeInput,
     maxCostInput,
     minLtpInput,

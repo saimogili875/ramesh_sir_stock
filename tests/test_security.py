@@ -64,10 +64,10 @@ def test_session_secret_validation():
 def test_unauthenticated_requests_are_rejected(raw_client):
     client, _ = raw_client
 
-    # Public /health returns ONLY {"status": "ok"}
+    # Public /health returns ONLY status and db health
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.json() == {"status": "ok"}
+    assert health.json() == {"status": "ok", "db": "ok"}
 
     # Docs disabled when DEBUG=false (unauthenticated redirects to /login; authenticated returns 404)
     assert client.get("/docs", follow_redirects=False).status_code == 302
@@ -125,7 +125,7 @@ def test_login_success_failure_and_rate_limit(raw_client):
     assert ok.headers["location"] == "/stocks"
     set_cookie = ok.headers.get("set-cookie", "").lower()
     assert "httponly" in set_cookie
-    assert "samesite=strict" in set_cookie
+    assert "samesite=lax" in set_cookie
 
     # / redirects to /stocks and /trades is 404 when LEGACY_PAGES_ENABLED=false
     root = client.get("/", follow_redirects=False)
@@ -225,3 +225,32 @@ def test_connection_capability_mapping(raw_client, monkeypatch):
     assert data["mode"] == "analytics"
     assert data["allowed_list"] == ["ltp", "option_chain"]
     assert data["margin"]["allowed"] is False
+
+
+def test_invalid_bcrypt_hash_logs_warning_and_returns_401(raw_client, monkeypatch, caplog):
+    from app.security import verify_admin_credentials_with_reason
+
+    ok, reason = verify_admin_credentials_with_reason("admin", "pw", "admin", "not-a-bcrypt-hash")
+    assert ok is False
+    assert reason == "invalid hash format"
+    assert "ADMIN_PASSWORD_HASH is not a valid bcrypt hash" in caplog.text
+
+    ok2, reason2 = verify_admin_credentials_with_reason("admin", "pw", "admin", "$2b$12$broken")
+    assert ok2 is False
+    assert reason2 == "invalid hash format"
+
+    client, _ = raw_client
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        type(main_module.settings)(
+            **{**main_module.settings.__dict__, "admin_password_hash": "plain-or-broken"}
+        ),
+    )
+    resp = client.post(
+        "/login",
+        data={"username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 401
+    assert "Invalid username or password" in resp.text

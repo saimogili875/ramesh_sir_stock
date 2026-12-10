@@ -149,11 +149,13 @@ class StockOptionRowComputed(BaseModel):
     break_even: Optional[float]
     be_pct: Optional[float]
     roi_pct: Optional[float]
+    profit_at_target: Optional[float] = None
     margin: Optional[float]
     margin_source: str = "unavailable"
     classification: str
     price_quality: str = "OK"
     roi_warn: bool = False
+    thin_edge: bool = False
     oi: Optional[int] = None
     volume: Optional[int] = None
     last_trade_time: Optional[str] = None
@@ -177,6 +179,8 @@ class StockOptionsResponse(BaseModel):
     be_min: float = 10.0
     roi_min: float = 6.0
     default_move_pct: float = 15.0
+    target_mode: str = "fixed"
+    extra_move_pct: float = 5.0
     roi_warn_pct: float = 300.0
     include_charges: bool = False
     move_source: str = "fixed"
@@ -203,6 +207,13 @@ class StockOptionsResponse(BaseModel):
     upstox_connected: bool = False
     needs_relogin: bool = False
     instruments_loading: bool = False
+    instruments_updated_at: Optional[str] = None
+    data_incomplete: bool = False
+    data_incomplete_message: Optional[str] = None
+    poller_state: str = "stopped"
+    poller_reason: Optional[str] = None
+    poller_last_error: Optional[str] = None
+    poller_last_error_time: Optional[str] = None
     warning: Optional[str] = None
     counts: dict[str, int] = Field(default_factory=dict)
     rows: list[StockOptionRowComputed]

@@ -16,6 +16,9 @@
     <span>Daily OAuth Expiry: <strong id="settings-expiry">{{ expires_at_ist or '—' }}</strong></span>
     <span>Trading Mode: <strong>{{ 'Enabled' if trading_enabled else 'Disabled (read-only)' }}</strong></span>
   </div>
+  <p class="muted small-text" style="margin-bottom:1rem;">
+    Lot size source: stock lot sizes come from the daily Upstox NSE instruments file (<code>data/nse_instruments.json.gz</code>) or manual/CSV imports, and are never hardcoded.
+  </p>
 
   <div class="entry-grid">
     <form id="analytics-token-form" class="entry-card">

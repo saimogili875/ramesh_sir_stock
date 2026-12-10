@@ -1,8 +1,8 @@
 """One-time idempotent migration script: copy data from SQLite to PostgreSQL.
 
 Usage:
-    DATABASE_URL=postgresql://... python3 scripts/migrate_sqlite_to_postgres.py
-    python3 scripts/migrate_sqlite_to_postgres.py --sqlite-path ./nifty_dashboard.db
+    DATABASE_URL=postgresql://... python3 scripts/migrate_sqlite_to_pg.py
+    python3 scripts/migrate_sqlite_to_pg.py --sqlite-path ./nifty_dashboard.db
 """
 
 from __future__ import annotations

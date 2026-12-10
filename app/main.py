@@ -33,22 +33,25 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.calc import (
     be_move_pct,
+    beyond_be_target,
+    break_even,
     break_even_pct,
     classify_option,
     compute_option_metrics,
     estimate_charges,
     is_price_suspect,
+    is_thin_edge,
     margin_required,
     payoff_curve,
 )
 from app.config import settings
-from app.database import get_db, init_db
-from app.market_hours import is_market_open, market_status_label
+from app.database import get_db, init_db, log_db_error
+from app.market_hours import MARKET_CLOSE_TIME, MARKET_OPEN_TIME, NSE_HOLIDAYS, is_market_open, market_status_label
 from app.models import OptionRow, StockOptionRow, Trade
 from app.schemas import (
     OptionRowComputed,
@@ -74,6 +77,7 @@ from app.security import (
     create_session_token,
     validate_session_secret,
     verify_admin_credentials,
+    verify_admin_credentials_with_reason,
     verify_session_token,
 )
 from app.upstox import (
@@ -105,6 +109,10 @@ login_limiter = LoginRateLimiter()
 class PollerState:
     last_fetch_time: Optional[str] = None
     last_warning: Optional[str] = None
+    poller_state: str = "stopped"
+    poller_reason: Optional[str] = None
+    last_error: Optional[str] = None
+    last_error_time: Optional[str] = None
     needs_relogin: bool = False
     backoff_seconds: float = settings.poll_seconds
     active_expiry: Optional[str] = None
@@ -125,6 +133,10 @@ class StockPollerState:
     active_expiry: Optional[str] = None
     last_fetch_time: Optional[str] = None
     last_warning: Optional[str] = None
+    poller_state: str = "stopped"
+    poller_reason: Optional[str] = None
+    last_error: Optional[str] = None
+    last_error_time: Optional[str] = None
     needs_relogin: bool = False
     throttled: bool = False
     effective_hot_poll: float = settings.hot_poll_seconds
@@ -178,9 +190,13 @@ async def poll_stocks_once(db: Session) -> None:
     async with stock_poller.lock:
         _update_call_budget_throttle()
         if not is_market_open():
+            stock_poller.poller_state = "paused"
+            stock_poller.poller_reason = "market closed"
             return
         status = get_token_status(db)
         if not status["token"] or status["needs_relogin"]:
+            stock_poller.poller_state = "paused"
+            stock_poller.poller_reason = "token expired"
             if status.get("mode") == "expired":
                 poller.last_warning = "Please re-login"
                 poller.needs_relogin = True
@@ -256,19 +272,40 @@ async def poll_stocks_once(db: Session) -> None:
             stock_poller.warm_cursor = next_cursor
             stock_poller.last_fetch_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             stock_poller.last_warning = None
+            stock_poller.poller_state = "running"
+            stock_poller.poller_reason = None
             stock_poller.needs_relogin = False
             stock_poller.backoff_seconds = stock_poller.effective_hot_poll
         except UpstoxError as exc:
             stock_poller.last_warning = exc.message
+            stock_poller.last_error = exc.message
+            stock_poller.last_error_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if exc.needs_relogin:
                 clear_access_token(db)
                 stock_poller.needs_relogin = True
+                stock_poller.poller_state = "paused"
+                stock_poller.poller_reason = "token expired"
                 stock_poller.backoff_seconds = stock_poller.effective_hot_poll
             elif exc.rate_limited:
+                stock_poller.poller_state = "running"
+                stock_poller.poller_reason = "rate-limited"
                 stock_poller.backoff_seconds = min(
                     max(stock_poller.backoff_seconds * 2, 2.0),
                     10.0,
                 )
+            else:
+                stock_poller.poller_reason = "exception"
+        except Exception as exc:
+            logger.exception("Stock poller error: %s", exc)
+            stock_poller.last_warning = f"Poller error: {exc}"
+            stock_poller.last_error = str(exc)[:300]
+            stock_poller.last_error_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            stock_poller.poller_state = "running"
+            stock_poller.poller_reason = "exception"
+            stock_poller.backoff_seconds = min(
+                max(stock_poller.backoff_seconds * 2, 2.0),
+                10.0,
+            )
 
 
 def _open_db_session() -> Session:
@@ -349,15 +386,27 @@ async def _refresh_instruments_loop() -> None:
 
 
 async def _background_poller_loop() -> None:
+    stock_poller.poller_state = "running"
     while True:
         db = _open_db_session()
         try:
             await poll_upstox_once(db)
             await poll_stocks_once(db)
         except asyncio.CancelledError:
+            stock_poller.poller_state = "stopped"
             raise
         except Exception as exc:
+            logger.exception("Poller loop error: %s", exc)
             poller.last_warning = f"Poller error: {exc}"
+            stock_poller.last_warning = f"Poller error: {exc}"
+            stock_poller.last_error = str(exc)[:300]
+            stock_poller.last_error_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            stock_poller.poller_state = "running"
+            stock_poller.poller_reason = "exception"
+            stock_poller.backoff_seconds = min(
+                max(stock_poller.backoff_seconds * 2, 2.0),
+                10.0,
+            )
         finally:
             _close_db_session(db)
         wait_sec = max(0.1, min(poller.backoff_seconds, stock_poller.backoff_seconds))
@@ -380,6 +429,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        stock_poller.poller_state = "stopped"
         instruments_task.cancel()
         poller_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -548,10 +598,16 @@ def login_submit(
     username: str = Form(...),
     password: str = Form(...),
 ):
-    client_ip = request.client.host if request.client else "unknown"
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    client_ip = (
+        forwarded_for.split(",")[0].strip()
+        if forwarded_for
+        else (request.client.host if request.client else "unknown")
+    )
     locked, retry_after = login_limiter.is_locked(client_ip)
     if locked:
         mins = max(1, (retry_after + 59) // 60)
+        logger.warning("Login blocked for %s: rate limited", client_ip)
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -563,13 +619,15 @@ def login_submit(
             status_code=429,
         )
 
-    if not verify_admin_credentials(
+    ok, failure_reason = verify_admin_credentials_with_reason(
         username=username,
         password=password,
         expected_username=settings.admin_username,
         password_hash=settings.admin_password_hash,
-    ):
+    )
+    if not ok:
         login_limiter.record_failure(client_ip)
+        logger.warning("Login failed from %s: %s", client_ip, failure_reason)
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -582,7 +640,21 @@ def login_submit(
         )
 
     login_limiter.reset(client_ip)
-    signed, _ = create_session_token(username, settings.session_secret)
+    try:
+        signed, _ = create_session_token(username.strip(), settings.session_secret)
+    except Exception:
+        logger.error("Login failed from %s: session error", client_ip)
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {
+                "error": "Unable to create session. Check server configuration.",
+                "market_open": is_market_open(),
+                "market_label": market_status_label(),
+            },
+            status_code=500,
+        )
+
     hostname = (request.url.hostname or "").lower()
     is_local = hostname in ("localhost", "127.0.0.1", "testserver")
 
@@ -592,8 +664,8 @@ def login_submit(
         value=signed,
         max_age=SESSION_MAX_AGE_SECONDS,
         httponly=True,
-        samesite="strict",
-        secure=not is_local,
+        samesite="lax",
+        secure=(not settings.debug and not is_local),
         path="/",
     )
     return resp
@@ -620,6 +692,7 @@ def dashboard_page(request: Request):
             "default_be_min": settings.be_min_pct,
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
+            "default_extra_move_pct": settings.extra_move_pct,
             "default_sell_scenario": settings.sell_scenario,
             "market_open": is_market_open(),
             "market_label": market_status_label(),
@@ -745,6 +818,7 @@ def stocks_page(request: Request):
             "default_be_min": settings.be_min_pct,
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
+            "default_extra_move_pct": settings.extra_move_pct,
             "default_sell_scenario": settings.sell_scenario,
             "default_min_ltp": settings.min_ltp,
             "default_min_oi": settings.min_oi,
@@ -758,8 +832,13 @@ def stocks_page(request: Request):
 
 
 @app.get("/health")
-def health():
-    return {"status": "ok"}
+def health(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "ok", "db": "ok"}
+    except Exception as exc:
+        err_type = log_db_error(exc, "/health check")
+        return JSONResponse({"db": err_type}, status_code=503)
 
 
 @app.get("/api/status")
@@ -773,6 +852,10 @@ def api_status():
         "last_fetch_time": poller.last_fetch_time,
         "last_warning": poller.last_warning,
         "needs_relogin": poller.needs_relogin,
+        "poller_state": stock_poller.poller_state,
+        "poller_reason": stock_poller.poller_reason,
+        "last_error": stock_poller.last_error,
+        "last_error_time": stock_poller.last_error_time,
         **stats,
     }
 
@@ -788,6 +871,38 @@ _CLASSIFICATION_RANK = {
 def _normalize_sell_scenario(sell_scenario: Optional[str]) -> str:
     val = (sell_scenario or settings.sell_scenario or "flat").strip().lower()
     return val if val in ("flat", "adverse") else "flat"
+
+
+def _check_data_incomplete(
+    last_fetch_time: Optional[str],
+    now_ist: Optional[datetime] = None,
+) -> tuple[bool, Optional[str]]:
+    """Return (True, message) when market is closed on a trading day and last fetch was before 15:25 IST."""
+    if not last_fetch_time:
+        return False, None
+    current_ist = now_ist.astimezone(IST) if now_ist is not None else datetime.now(IST)
+    if current_ist.weekday() >= 5 or current_ist.date() in NSE_HOLIDAYS:
+        return False, None
+    market_open_now = (
+        (MARKET_OPEN_TIME <= current_ist.time() <= MARKET_CLOSE_TIME)
+        if now_ist is not None
+        else is_market_open()
+    )
+    if market_open_now:
+        return False, None
+    try:
+        parsed = datetime.fromisoformat(last_fetch_time.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        fetch_ist = parsed.astimezone(IST)
+    except ValueError:
+        return False, None
+    if fetch_ist.date() == current_ist.date() and (fetch_ist.hour, fetch_ist.minute) < (15, 25):
+        return (
+            True,
+            f"Data incomplete: last fetch {fetch_ist.strftime('%H:%M')} IST, market closed at 15:30",
+        )
+    return False, None
 
 
 async def _resolve_sell_margins_for_items(
@@ -1469,6 +1584,8 @@ def _build_stock_options_response(
     target_price: Optional[float] = None,
     spot_override: Optional[float] = None,
     default_move_pct: float = settings.default_move_pct,
+    target_mode: str = "fixed",
+    extra_move_pct: float = settings.extra_move_pct,
     be_min: float = settings.be_min_pct,
     roi_min: float = settings.roi_min_pct,
     option_type: Optional[str] = None,
@@ -1495,6 +1612,7 @@ def _build_stock_options_response(
         raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'.")
     norm_scenario = _normalize_sell_scenario(sell_scenario)
     norm_move_source = "historical" if (move_source or "").strip().lower() == "historical" else "fixed"
+    norm_target_mode = "beyond_be" if (target_mode or "").strip().lower() == "beyond_be" else "fixed"
     hist_map = historical_moves or {}
     margins_map = span_margins or {}
 
@@ -1580,11 +1698,15 @@ def _build_stock_options_response(
         if norm_move_source == "historical" and hist_map.get(r.symbol) is not None:
             move_pct_used = float(hist_map[r.symbol])  # type: ignore[arg-type]
 
+        row_be = break_even(r.option_type, r.strike, r.ltp) if r.ltp is not None else None
         if selected_symbol and target_price is not None:
-            row_target: Optional[float] = target_price
+            row_target: Optional[float] = round(target_price, 2)
         elif effective_spot is not None:
             if norm_side == "SELL" and norm_scenario == "flat":
-                row_target = effective_spot
+                row_target = round(effective_spot, 2)
+            elif norm_target_mode == "beyond_be" and row_be is not None:
+                raw_t = beyond_be_target(r.option_type, row_be, effective_spot, extra_pct=extra_move_pct)
+                row_target = round(raw_t, 2) if raw_t is not None else None
             else:
                 factor = 1.0 + (move_pct_used / 100.0) if r.option_type == "CE" else 1.0 - (move_pct_used / 100.0)
                 row_target = round(effective_spot * factor, 2)
@@ -1595,8 +1717,10 @@ def _build_stock_options_response(
         margin_source = "unavailable"
         price_quality = "OK"
         roi_warn = False
+        thin_edge = False
         est_charges_val: Optional[float] = None
         total_cost_charges: Optional[float] = None
+        profit_val: Optional[float] = None
 
         if r.lot_size is None or r.lot_size <= 0:
             be_val = None
@@ -1637,6 +1761,7 @@ def _build_stock_options_response(
             b_pct = round(b_pct_raw, 2) if b_pct_raw is not None else None
             roi_val = metrics["roi_pct"]
             roi_raw = metrics["roi_pct_raw"]
+            profit_val = metrics["profit"]
 
             if is_price_suspect(r.option_type, r.strike, r.ltp, effective_spot):
                 price_quality = "SUSPECT"
@@ -1663,6 +1788,8 @@ def _build_stock_options_response(
 
             if roi_val is not None and roi_val > settings.roi_warn_pct:
                 roi_warn = True
+            if norm_target_mode == "fixed" and norm_side == "BUY" and is_thin_edge(b_pct_raw, move_pct_used):
+                thin_edge = True
 
         if cls == "QUALIFIED" and price_quality == "OK":
             prev = qualified_best_roi.get(r.symbol)
@@ -1693,11 +1820,13 @@ def _build_stock_options_response(
                 break_even=be_val,
                 be_pct=b_pct,
                 roi_pct=roi_val,
+                profit_at_target=profit_val,
                 margin=margin,
                 margin_source=margin_source,
                 classification=cls,
                 price_quality=price_quality,
                 roi_warn=roi_warn,
+                thin_edge=thin_edge,
                 oi=r.oi,
                 volume=r.volume,
                 last_trade_time=ltt_utc.strftime("%Y-%m-%dT%H:%M:%SZ") if ltt_utc else None,
@@ -1758,12 +1887,16 @@ def _build_stock_options_response(
         | stock_poller.qualified_symbols
     )
 
+    data_incomplete, data_incomplete_msg = _check_data_incomplete(stock_poller.last_fetch_time)
+
     return StockOptionsResponse(
         market_open=is_market_open(),
         market_label=market_status_label(),
         be_min=be_min,
         roi_min=roi_min,
         default_move_pct=default_move_pct,
+        target_mode=norm_target_mode,
+        extra_move_pct=extra_move_pct,
         roi_warn_pct=settings.roi_warn_pct,
         include_charges=include_charges,
         move_source=norm_move_source,
@@ -1790,6 +1923,13 @@ def _build_stock_options_response(
         upstox_connected=upstox_connected,
         needs_relogin=needs_relogin,
         instruments_loading=stock_poller.instruments_loading,
+        instruments_updated_at=stock_poller.universe.loaded_at,
+        data_incomplete=data_incomplete,
+        data_incomplete_message=data_incomplete_msg,
+        poller_state=stock_poller.poller_state,
+        poller_reason=stock_poller.poller_reason,
+        poller_last_error=stock_poller.last_error,
+        poller_last_error_time=stock_poller.last_error_time,
         warning=stock_poller.last_warning,
         counts=counts,
         rows=paged_rows,
@@ -1811,6 +1951,8 @@ async def _build_stock_options_response_with_margins(
     target_price: Optional[float] = None,
     spot_override: Optional[float] = None,
     default_move_pct: float = settings.default_move_pct,
+    target_mode: str = "fixed",
+    extra_move_pct: float = settings.extra_move_pct,
     be_min: float = settings.be_min_pct,
     roi_min: float = settings.roi_min_pct,
     option_type: Optional[str] = None,
@@ -1849,6 +1991,8 @@ async def _build_stock_options_response_with_margins(
             target_price=target_price,
             spot_override=spot_override,
             default_move_pct=default_move_pct,
+            target_mode=target_mode,
+            extra_move_pct=extra_move_pct,
             be_min=be_min,
             roi_min=roi_min,
             option_type=option_type,
@@ -1926,6 +2070,8 @@ async def _build_stock_options_response_with_margins(
         target_price=target_price,
         spot_override=spot_override,
         default_move_pct=default_move_pct,
+        target_mode=target_mode,
+        extra_move_pct=extra_move_pct,
         be_min=be_min,
         roi_min=roi_min,
         option_type=option_type,
@@ -1956,6 +2102,8 @@ async def get_stock_options(
     target_price: Optional[float] = Query(default=None, gt=0),
     spot_price: Optional[float] = Query(default=None, gt=0),
     default_move_pct: float = Query(default=settings.default_move_pct, ge=0),
+    target_mode: str = Query(default="fixed"),
+    extra_move_pct: float = Query(default=settings.extra_move_pct, ge=0),
     be_min: float = Query(default=settings.be_min_pct, ge=0),
     roi_min: float = Query(default=settings.roi_min_pct),
     option_type: Optional[str] = Query(default=None),
@@ -1982,6 +2130,8 @@ async def get_stock_options(
         target_price=target_price,
         spot_override=spot_price,
         default_move_pct=default_move_pct,
+        target_mode=target_mode,
+        extra_move_pct=extra_move_pct,
         be_min=be_min,
         roi_min=roi_min,
         option_type=option_type,
@@ -2083,6 +2233,8 @@ async def ws_stocks(
     target_price: Optional[float] = Query(default=None),
     spot_price: Optional[float] = Query(default=None),
     default_move_pct: float = Query(default=settings.default_move_pct),
+    target_mode: str = Query(default="fixed"),
+    extra_move_pct: float = Query(default=settings.extra_move_pct),
     be_min: float = Query(default=settings.be_min_pct),
     roi_min: float = Query(default=settings.roi_min_pct),
     option_type: Optional[str] = Query(default=None),
@@ -2118,6 +2270,8 @@ async def ws_stocks(
                 target_price=target_price,
                 spot_override=spot_price,
                 default_move_pct=default_move_pct,
+                target_mode=target_mode,
+                extra_move_pct=extra_move_pct,
                 be_min=be_min,
                 roi_min=roi_min,
                 option_type=option_type,

@@ -47,7 +47,7 @@ def client():
 def test_health_endpoint(client: TestClient):
     resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
+    assert resp.json() == {"status": "ok", "db": "ok"}
 
 
 def test_manual_entry_and_computed_options(client: TestClient):
@@ -433,20 +433,41 @@ def test_stocks_missing_lot_size_two_expiries_filters_and_xss(client: TestClient
     assert "Last fetch" in js_text
 
 
-def test_database_url_normalization_and_validation():
-    from app.database import _make_engine, normalize_database_url
+def test_database_url_normalization_and_validation(caplog):
+    from app.database import _make_engine, classify_db_error, mask_database_url, normalize_database_url
 
-    assert normalize_database_url('  "postgres://user:pass@host:5432/db"  ') == (
+    assert normalize_database_url('  "postgres://user:pass@host:5432/db"\n') == (
         "postgresql+psycopg://user:pass@host:5432/db"
     )
-    assert normalize_database_url("'postgresql://user:pass@host:5432/db'") == (
+    assert normalize_database_url("DATABASE_URL='postgresql://user:pass@host:5432/db'") == (
         "postgresql+psycopg://user:pass@host:5432/db"
     )
-    for empty in ("", "   ", '""', "''"):
+    assert mask_database_url("postgresql+psycopg://user:supersecret@host:5432/db") == (
+        "user:***@host:5432/db"
+    )
+    for empty in ("", "   ", '""', "''", "DATABASE_URL="):
         with pytest.raises(ValueError, match="DATABASE_URL is empty"):
             _make_engine(empty)
-    with pytest.raises(ValueError, match="Invalid DATABASE_URL format"):
-        _make_engine("not-a-valid-url://secret-password@bad")
+    for placeholder in (
+        "postgresql://postgres:<YOUR_PASSWORD>@db.ref.supabase.co:5432/postgres",
+        "postgresql://postgres:[YOUR_PASSWORD]@db.ref.supabase.co:5432/postgres",
+    ):
+        with pytest.raises(ValueError, match="placeholder brackets"):
+            _make_engine(placeholder)
+    with pytest.raises(ValueError, match="Invalid DATABASE_URL format") as exc_info:
+        _make_engine("not-a-valid-url://user:secret-password@bad")
+    assert "secret-password" not in str(exc_info.value)
+
+    # Direct Supabase IPv6 host logs a warning without leaking password
+    caplog.clear()
+    _make_engine("postgresql://postgres:secretpw@db.xyz123.supabase.co:5432/postgres")
+    assert "Direct Supabase host is IPv6-only" in caplog.text
+    assert "secretpw" not in caplog.text
+
+    assert classify_db_error(ValueError("bad")) == "invalid_url"
+    assert classify_db_error(RuntimeError("FATAL: Tenant or user not found")) == "tenant_or_user_not_found"
+    assert classify_db_error(RuntimeError("FATAL: password authentication failed for user postgres")) == "authentication_failed"
+    assert classify_db_error(RuntimeError("could not connect to server: Network is unreachable")) == "network_unreachable"
 
 
 
