@@ -433,5 +433,22 @@ def test_stocks_missing_lot_size_two_expiries_filters_and_xss(client: TestClient
     assert "Last fetch" in js_text
 
 
+def test_database_url_normalization_and_validation():
+    from app.database import _make_engine, normalize_database_url
+
+    assert normalize_database_url('  "postgres://user:pass@host:5432/db"  ') == (
+        "postgresql+psycopg://user:pass@host:5432/db"
+    )
+    assert normalize_database_url("'postgresql://user:pass@host:5432/db'") == (
+        "postgresql+psycopg://user:pass@host:5432/db"
+    )
+    for empty in ("", "   ", '""', "''"):
+        with pytest.raises(ValueError, match="DATABASE_URL is empty"):
+            _make_engine(empty)
+    with pytest.raises(ValueError, match="Invalid DATABASE_URL format"):
+        _make_engine("not-a-valid-url://secret-password@bad")
+
+
+
 
 

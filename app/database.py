@@ -11,8 +11,12 @@ from app.config import settings
 
 
 def normalize_database_url(database_url: str) -> str:
-    """Normalize Postgres URLs to use the psycopg (v3) SQLAlchemy dialect."""
+    """Strip whitespace/quotes and normalize Postgres URLs to use psycopg (v3)."""
     url = (database_url or "").strip()
+    while len(url) >= 2 and url[0] == url[-1] and url[0] in ('"', "'"):
+        url = url[1:-1].strip()
+    if not url:
+        raise ValueError("DATABASE_URL is empty; set a valid PostgreSQL or SQLite connection URL.")
     if url.startswith("postgres://"):
         return "postgresql+psycopg://" + url[len("postgres://") :]
     if url.startswith("postgresql://"):
@@ -22,10 +26,15 @@ def normalize_database_url(database_url: str) -> str:
 
 def _make_engine(database_url: str):
     url = normalize_database_url(database_url)
-    if url.startswith("sqlite"):
-        return create_engine(url, connect_args={"check_same_thread": False})
-    connect_args = {} if "sslmode=" in url else {"sslmode": "require"}
-    return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+    try:
+        if url.startswith("sqlite"):
+            return create_engine(url, connect_args={"check_same_thread": False})
+        if url.startswith("postgresql"):
+            connect_args = {} if "sslmode=" in url else {"sslmode": "require"}
+            return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+        return create_engine(url, pool_pre_ping=True)
+    except Exception as exc:
+        raise ValueError("Invalid DATABASE_URL format; check scheme, host, and credentials.") from None
 
 
 engine = _make_engine(settings.database_url)
