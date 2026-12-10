@@ -54,6 +54,7 @@ class Settings:
     upstox_redirect_uri: str = os.getenv(
         "UPSTOX_REDIRECT_URI", "http://127.0.0.1:8000/auth/callback"
     )
+    upstox_analytics_token: str = os.getenv("UPSTOX_ANALYTICS_TOKEN", "")
 
 
 settings = Settings()

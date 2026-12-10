@@ -186,6 +186,9 @@ def get_active_token(
     key = encryption_key if encryption_key is not None else settings.encryption_key
     analytics_row = db.get(AppSetting, ANALYTICS_TOKEN_KEY)
     analytics_token = decrypt_secret(analytics_row.value if analytics_row else None, key)
+    if not analytics_token:
+        env_token = (settings.upstox_analytics_token or "").strip()
+        analytics_token = env_token or None
     analytics_masked = mask_last4(analytics_token)
 
     if analytics_token:

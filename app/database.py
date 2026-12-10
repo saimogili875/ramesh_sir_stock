@@ -1,18 +1,31 @@
-"""SQLite database engine and session management."""
+"""Database engine and session management (PostgreSQL via DATABASE_URL, SQLite fallback for tests)."""
 
 from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Normalize Postgres URLs to use the psycopg (v3) SQLAlchemy dialect."""
+    url = (database_url or "").strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 def _make_engine(database_url: str):
-    connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
-    return create_engine(database_url, connect_args=connect_args)
+    url = normalize_database_url(database_url)
+    if url.startswith("sqlite"):
+        return create_engine(url, connect_args={"check_same_thread": False})
+    connect_args = {} if "sslmode=" in url else {"sslmode": "require"}
+    return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
 
 
 engine = _make_engine(settings.database_url)
@@ -33,13 +46,13 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def _ensure_column(target_engine, table: str, column: str, ddl_type: str) -> None:
-    """Safely add a nullable column to an existing SQLite table if missing."""
-    with target_engine.begin() as conn:
-        cols = {
-            row[1]
-            for row in conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
-        }
-        if cols and column not in cols:
+    """Safely add a nullable column to an existing table if missing (SQLite & Postgres)."""
+    insp = inspect(target_engine)
+    if not insp.has_table(table):
+        return
+    cols = {col["name"] for col in insp.get_columns(table)}
+    if column not in cols:
+        with target_engine.begin() as conn:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"))
 
 
@@ -49,8 +62,9 @@ def init_db(target_engine=None) -> None:
 
     eng = target_engine or engine
     Base.metadata.create_all(bind=eng)
+    ts_type = "TIMESTAMP WITH TIME ZONE" if eng.dialect.name == "postgresql" else "DATETIME"
     _ensure_column(eng, "option_rows", "instrument_key", "VARCHAR(64)")
     _ensure_column(eng, "stock_option_rows", "instrument_key", "VARCHAR(64)")
     _ensure_column(eng, "stock_option_rows", "oi", "INTEGER")
     _ensure_column(eng, "stock_option_rows", "volume", "INTEGER")
-    _ensure_column(eng, "stock_option_rows", "last_trade_time", "DATETIME")
+    _ensure_column(eng, "stock_option_rows", "last_trade_time", ts_type)
