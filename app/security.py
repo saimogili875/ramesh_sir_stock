@@ -39,6 +39,52 @@ def validate_session_secret(secret: str) -> None:
         )
 
 
+def _strip_wrapping_quotes(value: str) -> str:
+    cleaned = value.strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def normalize_password_hash(password_hash: str) -> str:
+    """Normalize ADMIN_PASSWORD_HASH from env (strip quotes, prefix, and extra tokens)."""
+    cleaned = _strip_wrapping_quotes(password_hash or "")
+    if cleaned.startswith("ADMIN_PASSWORD_HASH="):
+        cleaned = _strip_wrapping_quotes(cleaned[len("ADMIN_PASSWORD_HASH=") :])
+    if any(ch.isspace() for ch in cleaned):
+        bcrypt_tokens = [
+            tok for tok in cleaned.split() if tok.startswith(("$2a$", "$2b$", "$2y$"))
+        ]
+        if bcrypt_tokens:
+            cleaned = bcrypt_tokens[-1]
+    return cleaned
+
+
+def validate_admin_password_hash(password_hash: str) -> tuple[bool, Optional[str], Optional[str]]:
+    """Validate ADMIN_PASSWORD_HASH format without ever logging the hash value itself."""
+    cleaned = normalize_password_hash(password_hash)
+    if not cleaned:
+        logger.warning("ADMIN_PASSWORD_HASH is missing (len=0)")
+        return False, "missing password hash", "Hash must be 60 characters starting with $2b$ (found 0 characters)"
+
+    has_space = any(ch.isspace() for ch in cleaned)
+    has_equals = "=" in cleaned
+    if not cleaned.startswith(("$2a$", "$2b$", "$2y$")) or len(cleaned) != 60:
+        logger.warning(
+            "ADMIN_PASSWORD_HASH invalid: len=%d prefix=%r has_space=%s has_equals=%s",
+            len(cleaned),
+            cleaned[:4],
+            has_space,
+            has_equals,
+        )
+        return (
+            False,
+            "invalid hash format",
+            f"Hash must be 60 characters starting with $2b$ (found {len(cleaned)} characters)",
+        )
+    return True, None, None
+
+
 def verify_admin_credentials_with_reason(
     username: str,
     password: str,
@@ -48,25 +94,27 @@ def verify_admin_credentials_with_reason(
     """Verify admin username and bcrypt hash, returning (ok, failure_reason)."""
     clean_user = (username or "").strip()
     clean_expected = (expected_username or "").strip()
-    clean_hash = (password_hash or "").strip().strip('"').strip("'").strip()
 
     if not clean_expected or not secrets.compare_digest(
         clean_user.encode("utf-8"), clean_expected.encode("utf-8")
     ):
         return False, "unknown user"
 
-    if not clean_hash:
-        logger.warning("ADMIN_PASSWORD_HASH is not configured")
-        return False, "missing password hash"
+    ok_format, reason, _ = validate_admin_password_hash(password_hash)
+    if not ok_format:
+        return False, reason
 
-    if not clean_hash.startswith(("$2a$", "$2b$", "$2y$")):
-        logger.warning("ADMIN_PASSWORD_HASH is not a valid bcrypt hash")
-        return False, "invalid hash format"
-
+    clean_hash = normalize_password_hash(password_hash)
     try:
         pw_ok = bcrypt.checkpw((password or "").encode("utf-8"), clean_hash.encode("utf-8"))
     except ValueError:
-        logger.warning("ADMIN_PASSWORD_HASH is not a valid bcrypt hash")
+        logger.warning(
+            "ADMIN_PASSWORD_HASH invalid: len=%d prefix=%r has_space=%s has_equals=%s",
+            len(clean_hash),
+            clean_hash[:4],
+            any(ch.isspace() for ch in clean_hash),
+            "=" in clean_hash,
+        )
         return False, "invalid hash format"
 
     if not pw_ok:

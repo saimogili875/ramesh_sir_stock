@@ -88,6 +88,12 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    ```
    Open `http://127.0.0.1:8000` in your browser.
 
+## Render env vars
+
+When setting environment variables in the Render dashboard:
+- Paste **only the value** — do **not** include the variable name (e.g. no `ADMIN_PASSWORD_HASH=` or `DATABASE_URL=`) and do **not** wrap the value in quotes.
+- For `ADMIN_PASSWORD_HASH`, run `python3 scripts/make_hash.py` and paste the 60-character `$2b$12$...` line from stdout.
+
 ## Classification Rules & Columns
 
 The option chain table displays:

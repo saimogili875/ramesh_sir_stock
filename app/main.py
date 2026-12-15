@@ -78,6 +78,8 @@ from app.security import (
     LoginRateLimiter,
     create_oauth_state_token,
     create_session_token,
+    normalize_password_hash,
+    validate_admin_password_hash,
     validate_session_secret,
     verify_admin_credentials,
     verify_admin_credentials_with_reason,
@@ -430,6 +432,9 @@ async def _background_poller_loop() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     validate_session_secret(settings.session_secret)
+    ok_hash, _, hash_detail = validate_admin_password_hash(settings.admin_password_hash)
+    if not ok_hash:
+        logger.warning("Startup auth check: %s", hash_detail)
     if settings.host == "0.0.0.0" and not settings.admin_password_hash:
         logger.warning(
             "SECURITY WARNING: HOST is 0.0.0.0 while ADMIN_PASSWORD_HASH is not set! "
@@ -662,11 +667,12 @@ def login_submit(
         if not is_config_err:
             login_limiter.record_failure(client_ip)
         logger.warning("Login failed from %s: %s", client_ip, failure_reason)
-        err_msg = (
-            f"Server login is misconfigured ({failure_reason}). Check ADMIN_PASSWORD_HASH."
-            if is_config_err
-            else "Invalid username or password."
-        )
+        if is_config_err:
+            _, _, detail_msg = validate_admin_password_hash(settings.admin_password_hash)
+            cleaned_len = len(normalize_password_hash(settings.admin_password_hash))
+            err_msg = f"Server login is misconfigured: {detail_msg or f'Hash must be 60 characters starting with $2b$ (found {cleaned_len} characters)'}"
+        else:
+            err_msg = "Invalid username or password."
         return templates.TemplateResponse(
             request,
             "login.html",

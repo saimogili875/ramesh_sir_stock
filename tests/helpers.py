@@ -25,6 +25,9 @@ def ensure_test_env() -> None:
     os.environ["DEBUG"] = "false"
     os.environ["LEGACY_PAGES_ENABLED"] = "false"
     os.environ["TRADING_ENABLED"] = "false"
+    os.environ.setdefault("UPSTOX_API_KEY", "test-upstox-api-key")
+    os.environ.setdefault("UPSTOX_API_SECRET", "test-upstox-api-secret")
+    os.environ.setdefault("UPSTOX_REDIRECT_URI", "http://127.0.0.1:8000/auth/callback")
 
 
 def authenticate_client(client) -> str:

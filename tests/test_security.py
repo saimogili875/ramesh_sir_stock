@@ -228,12 +228,18 @@ def test_connection_capability_mapping(raw_client, monkeypatch):
 
 
 def test_invalid_bcrypt_hash_logs_warning_and_returns_401(raw_client, monkeypatch, caplog):
-    from app.security import verify_admin_credentials_with_reason
+    import bcrypt
+    from app.security import normalize_password_hash, verify_admin_credentials_with_reason
+
+    real_hash = bcrypt.hashpw(b"pw", bcrypt.gensalt()).decode("utf-8")
+    assert normalize_password_hash(f"  'ADMIN_PASSWORD_HASH={real_hash}'  ") == real_hash
+    assert normalize_password_hash(f"extra-junk {real_hash}") == real_hash
 
     ok, reason = verify_admin_credentials_with_reason("admin", "pw", "admin", "not-a-bcrypt-hash")
     assert ok is False
     assert reason == "invalid hash format"
-    assert "ADMIN_PASSWORD_HASH is not a valid bcrypt hash" in caplog.text
+    assert "ADMIN_PASSWORD_HASH invalid: len=17 prefix='not-' has_space=False has_equals=False" in caplog.text
+    assert "not-a-bcrypt-hash" not in caplog.text
 
     ok2, reason2 = verify_admin_credentials_with_reason("admin", "pw", "admin", "$2b$12$broken")
     assert ok2 is False
@@ -254,7 +260,13 @@ def test_invalid_bcrypt_hash_logs_warning_and_returns_401(raw_client, monkeypatc
             follow_redirects=False,
         )
         assert resp.status_code == 401
-        assert "Server login is misconfigured" in resp.text
+        assert "Hash must be 60 characters starting with $2b$ (found 15 characters)" in resp.text
+
+    # Startup lifespan logs clear WARNING when ADMIN_PASSWORD_HASH is invalid
+    caplog.clear()
+    with TestClient(app):
+        pass
+    assert "Startup auth check: Hash must be 60 characters starting with $2b$" in caplog.text
 
 
 def test_secure_cookie_uses_scheme_and_trust_proxy(raw_client, monkeypatch):
