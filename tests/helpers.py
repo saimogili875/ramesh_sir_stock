@@ -40,3 +40,13 @@ def authenticate_client(client) -> str:
     csrf = match.group(1) if match else ""
     client.headers.update({"X-CSRF-Token": csrf})
     return csrf
+
+
+def complete_upstox_oauth(client, code: str = "abc"):
+    """Initiate /auth/login to obtain the signed state cookie, then hit /auth/callback."""
+    from urllib.parse import parse_qs, urlsplit
+
+    login_resp = client.get("/auth/login", follow_redirects=False)
+    assert login_resp.status_code in (302, 307)
+    state = parse_qs(urlsplit(login_resp.headers["location"]).query)["state"][0]
+    return client.get(f"/auth/callback?code={code}&state={state}", follow_redirects=False)

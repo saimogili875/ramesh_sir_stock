@@ -286,13 +286,13 @@ def test_options_classification_filters_and_missing_data(client: TestClient):
     ).json()
     assert sell_data["rows"][0]["margin"] is None
 
-    # Missing target_nifty -> BE% < 10% gives REJECTED (early verdict), BE% >= 10% or missing LTP gives NO DATA
+    # Missing target_nifty -> ROI is None -> always NO DATA, never REJECTED
     no_target = client.get("/api/options", params={"expiry": "2026-12-10"}).json()
     by_strike_type = {(r["strike"], r["option_type"]): r["classification"] for r in no_target["rows"]}
     assert by_strike_type[(28500.0, "CE")] == "NO DATA"
     assert by_strike_type[(26000.0, "PE")] == "NO DATA"
-    assert by_strike_type[(25800.0, "CE")] == "REJECTED"
-    assert by_strike_type[(25800.0, "PE")] == "REJECTED"
+    assert by_strike_type[(25800.0, "CE")] == "NO DATA"
+    assert by_strike_type[(25800.0, "PE")] == "NO DATA"
 
 
 def test_nse_holiday_is_market_closed():

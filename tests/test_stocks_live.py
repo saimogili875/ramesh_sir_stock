@@ -36,7 +36,7 @@ from app.main import (
     stock_poller,
 )
 from app.upstox import UpstoxError, reset_upstox_call_stats
-from helpers import TEST_ADMIN_PASS, TEST_ADMIN_USER, authenticate_client
+from helpers import TEST_ADMIN_PASS, TEST_ADMIN_USER, authenticate_client, complete_upstox_oauth
 
 
 def _sample_nse_items() -> list[dict]:
@@ -196,7 +196,7 @@ def test_stock_poller_upserts_and_skips_when_closed_or_no_token(client: TestClie
         return "token-123"
 
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
-    client.get("/auth/callback?code=abc", follow_redirects=False)
+    complete_upstox_oauth(client, code="abc")
 
     fetch_calls = 0
 
@@ -246,7 +246,7 @@ def test_stock_poller_call_budget_429_and_401(client: TestClient, monkeypatch):
         return "token-123"
 
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
-    client.get("/auth/callback?code=abc", follow_redirects=False)
+    complete_upstox_oauth(client, code="abc")
     monkeypatch.setattr(main_module, "is_market_open", lambda: True)
 
     # Simulate 80% of call budget used -> throttles HOT tier to 2s

@@ -45,6 +45,7 @@
   const throttledBadge = document.getElementById("stock-throttled-badge");
   const delayedBadge = document.getElementById("stock-delayed-badge");
   const shortlistLine = document.getElementById("stock-shortlist-line");
+  const staleHiddenNote = document.getElementById("stock-stale-hidden-note");
   const spotNote = document.getElementById("stock-spot-note");
   const pollerFooter = document.getElementById("stock-poller-footer");
   const closedNote = document.getElementById("stock-closed-note");
@@ -122,11 +123,11 @@
       spotInput.value = "";
       targetInput.value = "";
       spotInput.title = "Select one stock to use this";
-      targetInput.title = "Select one stock to use this";
+      targetInput.title = "select one stock";
       spotInput.placeholder = "Select one stock to use this";
-      targetInput.placeholder = "Select one stock to use this";
+      targetInput.placeholder = "select one stock";
       spotHint.textContent = "Select one stock to use this";
-      targetHint.textContent = "Select one stock to use this";
+      targetHint.textContent = "select one stock";
     } else {
       spotInput.title = "Override spot price for selected stock";
       targetInput.title = "Optional target price for selected stock";
@@ -186,8 +187,8 @@
     const singleStock = Boolean(stockSelect.value && stockSelect.value !== "ALL");
     if (singleStock) {
       params.set("symbol", stockSelect.value);
-      if (spotInput.value) params.set("spot_price", spotInput.value);
-      if (targetInput.value) params.set("target_price", targetInput.value);
+      if (spotInput.value !== "") params.set("spot_price", spotInput.value);
+      if (targetInput.value !== "") params.set("target_price", targetInput.value);
     }
     if (searchInput.value.trim()) params.set("search", searchInput.value.trim());
     if (expirySelect.value) params.set("expiry", expirySelect.value);
@@ -293,7 +294,7 @@
     const { rowClass, badgeClass } = classificationMeta(row.classification);
     if (tr.className !== rowClass) tr.className = rowClass;
 
-    while (tr.children.length < 12) {
+    while (tr.children.length < 14) {
       tr.appendChild(document.createElement("td"));
     }
     const cells = tr.children;
@@ -349,7 +350,7 @@
     cells[8].textContent = "";
     const roiMain = document.createElement("div");
     roiMain.textContent =
-      row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 1) + "%" : "—";
+      row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 2) + "%" : "—";
     cells[8].appendChild(roiMain);
     if (row.target_used !== null && row.target_used !== undefined) {
       const tSub = document.createElement("div");
@@ -385,7 +386,31 @@
         : "—";
     setCellText(cells[9], profText, profClass);
 
-    // 10: Cost / Margin + lot size subtitle + est. charges + tooltip (XSS-safe)
+    // 10: Net ROI % (after entry + exit charges)
+    const netRoiClass =
+      row.net_roi_pct === null || row.net_roi_pct === undefined
+        ? "num"
+        : row.net_roi_pct >= 0
+        ? "num pos"
+        : "num neg";
+    const netRoiText =
+      row.net_roi_pct !== null && row.net_roi_pct !== undefined ? fmtNum(row.net_roi_pct, 2) + "%" : "—";
+    setCellText(cells[10], netRoiText, netRoiClass);
+
+    // 11: Net Profit (Rs) (after entry + exit charges)
+    const netProfClass =
+      row.net_profit === null || row.net_profit === undefined
+        ? "num"
+        : row.net_profit >= 0
+        ? "num pos"
+        : "num neg";
+    const netProfText =
+      row.net_profit !== null && row.net_profit !== undefined
+        ? (row.net_profit >= 0 ? "₹" : "-₹") + fmtNum(Math.abs(row.net_profit), 2)
+        : "—";
+    setCellText(cells[11], netProfText, netProfClass);
+
+    // 12: Cost / Margin + lot size subtitle + est. charges + tooltip (XSS-safe)
     let marginText = "—";
     if (row.margin !== null && row.margin !== undefined) {
       const displayVal =
@@ -399,11 +424,11 @@
           ? "Fetching margin..."
           : `Needs Upstox margin (${row.no_data_reason || "unavailable"})`;
     }
-    cells[10].className = "num";
-    cells[10].textContent = "";
+    cells[12].className = "num";
+    cells[12].textContent = "";
     const marginMain = document.createElement("div");
     marginMain.textContent = marginText;
-    cells[10].appendChild(marginMain);
+    cells[12].appendChild(marginMain);
     if (row.lot_size !== null && row.lot_size !== undefined) {
       const lotSub = document.createElement("div");
       lotSub.className = "muted small-text";
@@ -411,35 +436,35 @@
         row.est_charges !== null && row.est_charges !== undefined
           ? `lot ${fmtInt(row.lot_size)} (+₹${fmtNum(row.est_charges, 2)} est.)`
           : `lot ${fmtInt(row.lot_size)}`;
-      cells[10].appendChild(lotSub);
+      cells[12].appendChild(lotSub);
     }
     const marginTip =
       selectedSide === "BUY"
         ? `Maximum loss for a buyer (source: ${row.margin_source || "premium"})`
         : `Margin source: ${row.margin_source || "unavailable"}`;
-    if (cells[10].title !== marginTip) cells[10].title = marginTip;
+    if (cells[12].title !== marginTip) cells[12].title = marginTip;
 
-    // 11: Class + optional Check price badge + no_data_reason (XSS-safe)
-    cells[11].className = "";
-    cells[11].textContent = "";
+    // 13: Class + optional Check price badge + no_data_reason (XSS-safe)
+    cells[13].className = "";
+    cells[13].textContent = "";
     const badge = document.createElement("span");
     badge.className = `badge ${badgeClass}`;
     badge.textContent = row.classification;
-    cells[11].appendChild(badge);
+    cells[13].appendChild(badge);
 
     if (row.price_quality === "SUSPECT") {
       const suspectBadge = document.createElement("span");
       suspectBadge.className = "badge badge-partial";
       suspectBadge.style.marginLeft = "0.35rem";
       suspectBadge.textContent = "Check price";
-      cells[11].appendChild(suspectBadge);
+      cells[13].appendChild(suspectBadge);
     }
 
     if (row.no_data_reason) {
       const reasonEl = document.createElement("div");
       reasonEl.className = "muted small-text no-data-reason";
       reasonEl.textContent = row.no_data_reason;
-      cells[11].appendChild(reasonEl);
+      cells[13].appendChild(reasonEl);
     }
   }
 
@@ -465,7 +490,7 @@
       tbody.innerHTML = "";
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 12;
+      td.colSpan = 14;
       td.className = "empty-cell";
       td.textContent = emptyStateMessage(data);
       tr.appendChild(td);
@@ -562,6 +587,11 @@
     const shownTotal = data.total_rows ?? (data.rows || []).length;
     const totalMatching = data.total_matching ?? shownTotal;
     shortlistLine.textContent = `${shownTotal} contracts shortlisted from ${totalMatching}`;
+    if (staleHiddenNote) {
+      const staleCnt = data.stale_hidden_count || 0;
+      staleHiddenNote.classList.toggle("hidden", staleCnt <= 0);
+      staleHiddenNote.textContent = staleCnt > 0 ? `${staleCnt} rows hidden as stale` : "";
+    }
 
     const newestIso = newestUpdatedAt(data.rows);
     const fetchIso = data.last_fetch_time || newestIso;
@@ -918,6 +948,19 @@
     }).catch((err) => showAlert(err.message))
   );
 
+  let initialAuthBanner = null;
+  const initParams = new URLSearchParams(window.location.search);
+  if (initParams.get("auth") === "ok") {
+    initialAuthBanner = { msg: "Upstox connected successfully.", kind: "info" };
+  } else if (initParams.get("auth_error")) {
+    initialAuthBanner = { msg: `Upstox login failed: ${initParams.get("auth_error")}`, kind: "error" };
+  }
+
   syncStockLockState();
-  loadStocks().then(connectWebSocket);
+  loadStocks().then(() => {
+    if (initialAuthBanner) {
+      showAlert(initialAuthBanner.msg, initialAuthBanner.kind);
+    }
+    connectWebSocket();
+  });
 })();

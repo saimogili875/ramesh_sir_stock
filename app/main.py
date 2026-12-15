@@ -44,6 +44,7 @@ from app.calc import (
     classify_option,
     compute_option_metrics,
     estimate_charges,
+    estimate_roundtrip_charges,
     is_price_suspect,
     is_thin_edge,
     margin_required,
@@ -71,13 +72,16 @@ from app.instruments import (
     select_strikes_around_spot,
 )
 from app.security import (
+    OAUTH_STATE_COOKIE_NAME,
     SESSION_COOKIE_NAME,
     SESSION_MAX_AGE_SECONDS,
     LoginRateLimiter,
+    create_oauth_state_token,
     create_session_token,
     validate_session_secret,
     verify_admin_credentials,
     verify_admin_credentials_with_reason,
+    verify_oauth_state_token,
     verify_session_token,
 )
 from app.upstox import (
@@ -94,6 +98,7 @@ from app.upstox import (
     get_active_token,
     get_token_status,
     get_upstox_call_stats,
+    mark_analytics_token_invalid,
     record_upstox_call,
     save_access_token,
     save_analytics_token,
@@ -281,10 +286,15 @@ async def poll_stocks_once(db: Session) -> None:
             stock_poller.last_error = exc.message
             stock_poller.last_error_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if exc.needs_relogin:
-                clear_access_token(db)
+                if status.get("mode") == "analytics":
+                    mark_analytics_token_invalid(db, True)
+                    stock_poller.last_warning = "Analytics token invalid"
+                    stock_poller.poller_reason = "Analytics token invalid"
+                else:
+                    clear_access_token(db)
+                    stock_poller.poller_reason = "token expired"
                 stock_poller.needs_relogin = True
                 stock_poller.poller_state = "paused"
-                stock_poller.poller_reason = "token expired"
                 stock_poller.backoff_seconds = stock_poller.effective_hot_poll
             elif exc.rate_limited:
                 stock_poller.poller_state = "running"
@@ -355,7 +365,11 @@ async def poll_upstox_once(db: Session) -> None:
         except UpstoxError as exc:
             poller.last_warning = exc.message
             if exc.needs_relogin:
-                clear_access_token(db)
+                if status.get("mode") == "analytics":
+                    mark_analytics_token_invalid(db, True)
+                    poller.last_warning = "Analytics token invalid"
+                else:
+                    clear_access_token(db)
                 poller.needs_relogin = True
                 poller.backoff_seconds = settings.poll_seconds
             elif exc.rate_limited:
@@ -469,13 +483,27 @@ templates.env.globals["csrf_token"] = _get_csrf_token
 
 
 def _is_public_path(path: str) -> bool:
-    if path in ("/health", "/login", "/auth/callback"):
+    if path in ("/health", "/login"):
         return True
     if path.startswith("/static/"):
         return True
     if settings.debug and path in ("/docs", "/redoc", "/openapi.json"):
         return True
     return False
+
+
+def _is_https_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto") if settings.trust_proxy else None
+    effective = (proto.split(",")[0].strip().lower() if proto else "") or request.url.scheme.lower()
+    return effective == "https"
+
+
+def _get_client_ip(request: Request) -> str:
+    if settings.trust_proxy:
+        forwarded_for = request.headers.get("x-forwarded-for", "")
+        if forwarded_for:
+            return forwarded_for.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def _require_ws_session(websocket: WebSocket) -> bool:
@@ -489,9 +517,18 @@ async def auth_and_csrf_middleware(request: Request, call_next):
     if _is_public_path(path):
         return await call_next(request)
 
+    if path == "/auth/callback" and verify_oauth_state_token(
+        request.cookies.get(OAUTH_STATE_COOKIE_NAME),
+        request.query_params.get("state"),
+        settings.session_secret,
+    ):
+        return await call_next(request)
+
     cookie = request.cookies.get(SESSION_COOKIE_NAME)
     session = verify_session_token(cookie, settings.session_secret)
     if session is None:
+        if path == "/auth/login":
+            return RedirectResponse(url="/login", status_code=302)
         if path.startswith("/api/") or path.startswith("/auth/"):
             return JSONResponse({"detail": "Authentication required"}, status_code=401)
         return RedirectResponse(url="/login", status_code=302)
@@ -598,12 +635,7 @@ def login_submit(
     username: str = Form(...),
     password: str = Form(...),
 ):
-    forwarded_for = request.headers.get("x-forwarded-for", "")
-    client_ip = (
-        forwarded_for.split(",")[0].strip()
-        if forwarded_for
-        else (request.client.host if request.client else "unknown")
-    )
+    client_ip = _get_client_ip(request)
     locked, retry_after = login_limiter.is_locked(client_ip)
     if locked:
         mins = max(1, (retry_after + 59) // 60)
@@ -626,13 +658,20 @@ def login_submit(
         password_hash=settings.admin_password_hash,
     )
     if not ok:
-        login_limiter.record_failure(client_ip)
+        is_config_err = failure_reason in ("missing password hash", "invalid hash format")
+        if not is_config_err:
+            login_limiter.record_failure(client_ip)
         logger.warning("Login failed from %s: %s", client_ip, failure_reason)
+        err_msg = (
+            f"Server login is misconfigured ({failure_reason}). Check ADMIN_PASSWORD_HASH."
+            if is_config_err
+            else "Invalid username or password."
+        )
         return templates.TemplateResponse(
             request,
             "login.html",
             {
-                "error": "Invalid username or password.",
+                "error": err_msg,
                 "market_open": is_market_open(),
                 "market_label": market_status_label(),
             },
@@ -655,9 +694,6 @@ def login_submit(
             status_code=500,
         )
 
-    hostname = (request.url.hostname or "").lower()
-    is_local = hostname in ("localhost", "127.0.0.1", "testserver")
-
     resp = RedirectResponse(url="/stocks", status_code=302)
     resp.set_cookie(
         key=SESSION_COOKIE_NAME,
@@ -665,7 +701,7 @@ def login_submit(
         max_age=SESSION_MAX_AGE_SECONDS,
         httponly=True,
         samesite="lax",
-        secure=(not settings.debug and not is_local),
+        secure=_is_https_request(request),
         path="/",
     )
     return resp
@@ -1007,6 +1043,7 @@ def _build_options_response(
             roi_min=roi_min,
             side=norm_side,
             margin=margin,
+            be_max=settings.be_max_pct,
         )
         no_data_reason: Optional[str] = None
         if cls == "NO DATA":
@@ -1396,32 +1433,58 @@ def auth_status(db: Session = Depends(get_db)):
 
 
 @app.get("/auth/login")
-def auth_login():
+def auth_login(request: Request):
+    state, signed_state = create_oauth_state_token(settings.session_secret)
     try:
-        url = build_login_url()
+        url = build_login_url(state=state)
     except UpstoxError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-    return RedirectResponse(url=url)
+    resp = RedirectResponse(url=url)
+    resp.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=signed_state,
+        max_age=600,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path="/",
+    )
+    return resp
 
 
 @app.get("/auth/callback")
 async def auth_callback(
+    request: Request,
     code: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
     error: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
 ):
+    state_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+    if not verify_oauth_state_token(state_cookie, state, settings.session_secret):
+        resp = RedirectResponse(url="/stocks?auth_error=Invalid+or+expired+OAuth+state")
+        resp.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
+        return resp
     if error:
-        return RedirectResponse(url=f"/?auth_error={quote(error)}")
+        resp = RedirectResponse(url=f"/stocks?auth_error={quote(error)}")
+        resp.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
+        return resp
     if not code:
-        return RedirectResponse(url="/?auth_error=Missing+authorization+code")
+        resp = RedirectResponse(url="/stocks?auth_error=Missing+authorization+code")
+        resp.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
+        return resp
 
     try:
         token = await exchange_code_for_token(code)
         save_access_token(db, token)
     except UpstoxError as exc:
-        return RedirectResponse(url=f"/?auth_error={quote(exc.message)}")
+        resp = RedirectResponse(url=f"/stocks?auth_error={quote(exc.message)}")
+        resp.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
+        return resp
 
-    return RedirectResponse(url="/?auth=ok")
+    resp = RedirectResponse(url="/stocks?auth=ok")
+    resp.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
+    return resp
 
 
 @app.post("/auth/logout")
@@ -1448,7 +1511,10 @@ async def upstox_fetch(
         )
     except UpstoxError as exc:
         if exc.needs_relogin:
-            clear_access_token(db)
+            if status.get("mode") == "analytics":
+                mark_analytics_token_invalid(db, True)
+            else:
+                clear_access_token(db)
             poller.needs_relogin = True
         raise HTTPException(
             status_code=exc.status_code,
@@ -1663,6 +1729,8 @@ def _build_stock_options_response(
 
     search_term = search.strip().upper() if search and search.strip() else None
     now_utc = _utcnow()
+    market_open_now = is_market_open()
+    stale_hidden_count = 0
     counts = {"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0}
     computed_rows: list[StockOptionRowComputed] = []
     qualified_best_roi: dict[str, float] = {}
@@ -1686,7 +1754,8 @@ def _build_stock_options_response(
                 if r.last_trade_time.tzinfo is None
                 else r.last_trade_time.astimezone(timezone.utc)
             )
-            if stale_minutes > 0 and (now_utc - ltt_utc) > timedelta(minutes=stale_minutes):
+            if market_open_now and stale_minutes > 0 and (now_utc - ltt_utc) > timedelta(minutes=stale_minutes):
+                stale_hidden_count += 1
                 continue
 
         row_cost = (r.ltp * r.lot_size) if (r.ltp is not None and r.lot_size is not None and r.lot_size > 0) else None
@@ -1721,6 +1790,8 @@ def _build_stock_options_response(
         est_charges_val: Optional[float] = None
         total_cost_charges: Optional[float] = None
         profit_val: Optional[float] = None
+        net_profit_val: Optional[float] = None
+        net_roi_val: Optional[float] = None
 
         if r.lot_size is None or r.lot_size <= 0:
             be_val = None
@@ -1734,15 +1805,6 @@ def _build_stock_options_response(
             margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size, span_margin=raw_span)
             if norm_side == "BUY":
                 margin_source = "premium" if margin is not None else "unavailable"
-                if include_charges and margin is not None:
-                    est_charges_val = estimate_charges(
-                        margin,
-                        brokerage_per_order=settings.charges_brokerage_per_order,
-                        rate_pct=settings.charges_rate_pct,
-                    )
-                    if est_charges_val is not None:
-                        total_cost_charges = round(margin + est_charges_val, 2)
-                    margin_source = "estimate"
             else:
                 margin_source = "upstox" if margin is not None else "unavailable"
 
@@ -1763,6 +1825,25 @@ def _build_stock_options_response(
             roi_raw = metrics["roi_pct_raw"]
             profit_val = metrics["profit"]
 
+            if include_charges and margin is not None and margin > 0:
+                exit_amt = (
+                    (metrics["value_at_target"] * r.lot_size)
+                    if (metrics["value_at_target"] is not None and r.lot_size)
+                    else 0.0
+                )
+                est_charges_val = estimate_roundtrip_charges(
+                    margin,
+                    exit_amt,
+                    brokerage_per_order=settings.charges_brokerage_per_order,
+                    rate_pct=settings.charges_rate_pct,
+                )
+                if est_charges_val is not None:
+                    if norm_side == "BUY":
+                        total_cost_charges = round(margin + est_charges_val, 2)
+                    if profit_val is not None:
+                        net_profit_val = round(profit_val - est_charges_val, 2)
+                        net_roi_val = round(net_profit_val / margin * 100.0, 2)
+
             if is_price_suspect(r.option_type, r.strike, r.ltp, effective_spot):
                 price_quality = "SUSPECT"
                 cls = "NO DATA"
@@ -1775,6 +1856,7 @@ def _build_stock_options_response(
                     roi_min=roi_min,
                     side=norm_side,
                     margin=margin,
+                    be_max=settings.be_max_pct,
                 )
                 if cls == "NO DATA":
                     if norm_side == "SELL" and margin is None:
@@ -1832,6 +1914,8 @@ def _build_stock_options_response(
                 last_trade_time=ltt_utc.strftime("%Y-%m-%dT%H:%M:%SZ") if ltt_utc else None,
                 est_charges=est_charges_val,
                 total_cost_with_charges=total_cost_charges,
+                net_profit=net_profit_val,
+                net_roi_pct=net_roi_val,
                 move_pct_used=move_pct_used,
                 no_data_reason=no_data_reason,
                 target_used=row_target,
@@ -1888,11 +1972,15 @@ def _build_stock_options_response(
     )
 
     data_incomplete, data_incomplete_msg = _check_data_incomplete(stock_poller.last_fetch_time)
+    effective_warning = stock_poller.last_warning
+    if token_status.get("analytics_invalid") and not effective_warning:
+        effective_warning = "Analytics token invalid"
 
     return StockOptionsResponse(
-        market_open=is_market_open(),
+        market_open=market_open_now,
         market_label=market_status_label(),
         be_min=be_min,
+        be_max=settings.be_max_pct,
         roi_min=roi_min,
         default_move_pct=default_move_pct,
         target_mode=norm_target_mode,
@@ -1910,6 +1998,7 @@ def _build_stock_options_response(
         target_price=target_price if selected_symbol else None,
         total_matching=total_matching,
         total_rows=total_rows,
+        stale_hidden_count=stale_hidden_count,
         page=safe_page,
         page_size=safe_page_size,
         stocks_loaded=len(db_symbols),
@@ -1922,6 +2011,7 @@ def _build_stock_options_response(
         throttled=stock_poller.throttled,
         upstox_connected=upstox_connected,
         needs_relogin=needs_relogin,
+        analytics_invalid=bool(token_status.get("analytics_invalid")),
         instruments_loading=stock_poller.instruments_loading,
         instruments_updated_at=stock_poller.universe.loaded_at,
         data_incomplete=data_incomplete,
@@ -1930,7 +2020,7 @@ def _build_stock_options_response(
         poller_reason=stock_poller.poller_reason,
         poller_last_error=stock_poller.last_error,
         poller_last_error_time=stock_poller.last_error_time,
-        warning=stock_poller.last_warning,
+        warning=effective_warning,
         counts=counts,
         rows=paged_rows,
     )

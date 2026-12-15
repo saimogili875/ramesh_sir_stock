@@ -72,7 +72,7 @@ def test_suspect_price_below_intrinsic_excluded_from_qualified(client: TestClien
     assert res["counts"]["QUALIFIED"] == 1  # only 1450 CE
 
 
-def test_min_ltp_min_oi_stale_filters_and_roi_warn(client: TestClient):
+def test_min_ltp_min_oi_stale_filters_and_roi_warn(client: TestClient, monkeypatch):
     now = datetime.now(timezone.utc)
     stale_time = (now - timedelta(minutes=30)).isoformat()
     fresh_time = (now - timedelta(minutes=1)).isoformat()
@@ -84,18 +84,30 @@ def test_min_ltp_min_oi_stale_filters_and_roi_warn(client: TestClient):
             {"symbol": "STK1", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 0.5, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": fresh_time},
             # Filtered by min_oi=1000
             {"symbol": "STK2", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 20.0, "spot_price": 1200.0, "lot_size": 500, "oi": 200, "last_trade_time": fresh_time},
-            # Filtered by stale_minutes=15
+            # Filtered by stale_minutes=15 ONLY when market is open
             {"symbol": "STK3", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 20.0, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": stale_time},
             # Passes all + ROI > 300% -> roi_warn=True
             {"symbol": "STK4", "expiry": "2026-12-31", "strike": 1350, "option_type": "CE", "ltp": 10.0, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": fresh_time},
         ],
     )
 
+    # Market closed -> stale filter is skipped
+    monkeypatch.setattr(main_module, "is_market_open", lambda: False)
+    closed_res = client.get(
+        "/api/stocks/options",
+        params={"classification": "ALL", "min_ltp": 1.0, "min_oi": 1000, "stale_minutes": 15, "default_move_pct": 25},
+    ).json()
+    assert set(r["symbol"] for r in closed_res["rows"]) == {"STK4", "STK3"}
+    assert closed_res["stale_hidden_count"] == 0
+
+    # Market open -> stale filter hides STK3 and reports stale_hidden_count=1
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
     res = client.get(
         "/api/stocks/options",
         params={"classification": "ALL", "min_ltp": 1.0, "min_oi": 1000, "stale_minutes": 15, "default_move_pct": 25},
     ).json()
     assert [r["symbol"] for r in res["rows"]] == ["STK4"]
+    assert res["stale_hidden_count"] == 1
     assert res["rows"][0]["roi_warn"] is True
     assert res["rows"][0]["roi_pct"] > 300.0
 
@@ -127,9 +139,13 @@ def test_buy_regression_and_est_charges(client: TestClient):
         "/api/stocks/options",
         params={"symbol": "RELIANCE", "target_price": 1600, "classification": "ALL", "include_charges": "true"},
     ).json()
-    assert with_chg["rows"][0]["est_charges"] == 42.5
-    assert with_chg["rows"][0]["total_cost_with_charges"] == 22542.5
-    assert with_chg["rows"][0]["margin_source"] == "estimate"
+    # Entry (22500*0.1% + 20 = 42.5) + Exit (100000*0.1% + 20 = 120.0) = 162.5
+    chg_row = with_chg["rows"][0]
+    assert chg_row["est_charges"] == 162.5
+    assert chg_row["total_cost_with_charges"] == 22662.5
+    assert chg_row["net_profit"] == round(chg_row["profit_at_target"] - 162.5, 2)
+    assert chg_row["net_roi_pct"] == round(chg_row["net_profit"] / 22500.0 * 100.0, 2)
+    assert chg_row["margin_source"] == "premium"
 
 
 def test_playwright_buy_labels_and_delayed_badge(monkeypatch):
@@ -153,6 +169,7 @@ def test_playwright_buy_labels_and_delayed_badge(monkeypatch):
     app.dependency_overrides[get_db] = override_get_db
     stock_poller.universe = StockUniverse()
     stock_poller.active_expiry = None
+    monkeypatch.setattr(main_module, "_update_call_budget_throttle", lambda: None)
     stock_poller.effective_hot_poll = 2.0
     stock_poller.last_fetch_time = (datetime.now(timezone.utc) - timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
     monkeypatch.setattr(main_module, "is_market_open", lambda: True)

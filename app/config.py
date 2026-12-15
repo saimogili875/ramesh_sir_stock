@@ -20,6 +20,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 class Settings:
     host: str = os.getenv("HOST", "127.0.0.1")
     debug: bool = _env_bool("DEBUG", False)
+    trust_proxy: bool = _env_bool("TRUST_PROXY", False)
     legacy_pages_enabled: bool = _env_bool("LEGACY_PAGES_ENABLED", False)
     trading_enabled: bool = _env_bool("TRADING_ENABLED", False)
 
@@ -31,6 +32,11 @@ class Settings:
     lot_size: int = int(os.getenv("LOT_SIZE", "65"))
     database_url: str = os.getenv("DATABASE_URL", "sqlite:///./nifty_dashboard.db")
     be_min_pct: float = float(os.getenv("BE_MIN_PCT", "10"))
+    be_max_pct: Optional[float] = (
+        float(os.getenv("BE_MAX_PCT"))
+        if (os.getenv("BE_MAX_PCT") or "").strip()
+        else None
+    )
     roi_min_pct: float = float(os.getenv("ROI_MIN_PCT", "6"))
     default_move_pct: float = float(os.getenv("DEFAULT_MOVE_PCT", "15"))
     extra_move_pct: float = float(os.getenv("EXTRA_MOVE_PCT", "5"))

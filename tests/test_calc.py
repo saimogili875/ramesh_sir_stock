@@ -147,8 +147,15 @@ def test_classify_option_all_classes_and_boundaries():
     assert classify_option(12.0, None) == "NO DATA"
     assert classify_option(None, None) == "NO DATA"
 
-    # Early verdict: BE % below minimum with ROI None -> REJECTED immediately
-    assert classify_option(5.0, None, be_min=10.0, roi_min=6.0) == "REJECTED"
+    # Missing ROI (target missing) -> always NO DATA, never REJECTED
+    assert classify_option(5.0, None, be_min=10.0, roi_min=6.0) == "NO DATA"
+    assert classify_option(12.0, None, be_min=10.0, roi_min=6.0) == "NO DATA"
+
+    # Side-aware BE rule: SELL requires be_pct >= be_min; BUY uses be_max when set
+    assert classify_option(8.0, 12.0, be_min=10.0, roi_min=6.0, side="BUY", be_max=10.0) == "QUALIFIED"
+    assert classify_option(12.0, 12.0, be_min=10.0, roi_min=6.0, side="BUY", be_max=10.0) == "PARTIAL"
+    assert classify_option(8.0, 12.0, be_min=10.0, roi_min=6.0, side="SELL", margin=50000.0, be_max=10.0) == "PARTIAL"
+    assert classify_option(12.0, 12.0, be_min=10.0, roi_min=6.0, side="SELL", margin=50000.0, be_max=10.0) == "QUALIFIED"
 
 
 def test_margin_required_buy_and_sell():

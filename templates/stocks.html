@@ -38,8 +38,8 @@
         Target Price
         <a href="#" id="stock-reset-target" class="small-text" style="margin-left:0.4rem;color:var(--primary);">Reset</a>
       </span>
-      <input id="stock-target-input" type="number" step="0.05" placeholder="Select one stock to use this" title="Select one stock to use this" disabled />
-      <span id="stock-target-hint" class="hint-text">Select one stock to use this</span>
+      <input id="stock-target-input" type="number" step="0.05" placeholder="select one stock" title="select one stock" disabled />
+      <span id="stock-target-hint" class="hint-text">select one stock</span>
     </label>
 
     <label class="field">
@@ -96,6 +96,7 @@
     <label class="field">
       <span>BE Min %</span>
       <input id="stock-be-min" type="number" step="0.5" min="0" value="{{ default_be_min }}" />
+      <span class="hint-text">SELL: BE % ≥ min; BUY: uses BE_MAX_PCT if set</span>
     </label>
 
     <label class="field">
@@ -172,6 +173,7 @@
     <span id="stock-delayed-badge" class="badge badge-closed hidden">Update delayed</span>
     <span id="stock-sell-scenario-note" class="muted hidden">SELL scenario: Stays flat</span>
     <span id="stock-shortlist-line" class="summary-bar">0 contracts shortlisted from 0</span>
+    <span id="stock-stale-hidden-note" class="muted small-text hidden"></span>
     <span id="stock-closed-note" class="muted hidden">Market closed, showing last saved data</span>
     <span id="stock-incomplete-note" class="badge badge-partial hidden"></span>
   </div>
@@ -270,13 +272,15 @@
           <th class="num" title="Move needed to break even. Negative = already in the money.">BE %</th>
           <th id="stock-th-roi" class="num" title="ROI = (value at target - LTP) / LTP. Value at target = intrinsic value only.">ROI % @ target</th>
           <th class="num" title="(value at target - LTP) * lot size">Profit @ target (₹)</th>
+          <th class="num" title="Net ROI % after entry + exit charges">Net ROI %</th>
+          <th class="num" title="Net Profit after entry + exit charges">Net Profit (₹)</th>
           <th id="stock-th-margin" class="num" title="Maximum loss for a buyer">Cost (premium x lot)</th>
           <th>Class</th>
         </tr>
       </thead>
       <tbody id="stock-tbody">
         <tr>
-          <td colspan="12" class="empty-cell">Loading instruments...</td>
+          <td colspan="14" class="empty-cell">Loading instruments...</td>
         </tr>
       </tbody>
     </table>

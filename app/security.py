@@ -116,8 +116,38 @@ def verify_session_token(
     return {"u": str(data["u"]), "csrf": str(data["csrf"])}
 
 
+OAUTH_STATE_COOKIE_NAME = "upstox_oauth_state"
+
+
+def create_oauth_state_token(secret: str) -> tuple[str, str]:
+    """Return (raw_state, signed_state_cookie) for Upstox OAuth CSRF protection."""
+    state = secrets.token_urlsafe(24)
+    serializer = URLSafeTimedSerializer(secret, salt="upstox-oauth-state")
+    return state, serializer.dumps({"s": state})
+
+
+def verify_oauth_state_token(
+    signed_cookie: Optional[str],
+    state_param: Optional[str],
+    secret: str,
+    max_age: int = 600,
+) -> bool:
+    """Verify OAuth state query param matches the short-lived signed state cookie."""
+    if not signed_cookie or not state_param or not secret:
+        return False
+    serializer = URLSafeTimedSerializer(secret, salt="upstox-oauth-state")
+    try:
+        data = serializer.loads(signed_cookie, max_age=max_age)
+    except (BadSignature, SignatureExpired):
+        return False
+    expected = data.get("s") if isinstance(data, dict) else None
+    if not expected:
+        return False
+    return hmac.compare_digest(str(state_param), str(expected))
+
+
 class LoginRateLimiter:
-    """In-memory per-IP login failure limiter (5 failures per 15 minutes)."""
+    """In-memory per-IP login failure limiter (5 failures per 10 minutes)."""
 
     def __init__(
         self,

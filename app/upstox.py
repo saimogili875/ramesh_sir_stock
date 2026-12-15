@@ -35,6 +35,7 @@ _MONTHLY_MOVE_CACHE: dict[str, tuple[float, Optional[float]]] = {}
 
 TOKEN_EXPIRES_KEY = "upstox_token_expires_at"
 ANALYTICS_TOKEN_KEY = "upstox_analytics_token_enc"
+ANALYTICS_TOKEN_INVALID_KEY = "upstox_analytics_token_invalid"
 
 _MARGIN_CACHE_TTL = 60.0
 _MARGIN_CACHE: dict[tuple[str, int], tuple[float, Optional[float]]] = {}
@@ -103,20 +104,20 @@ def is_upstox_configured() -> bool:
     return bool(settings.upstox_api_key and settings.upstox_api_secret and settings.upstox_redirect_uri)
 
 
-def build_login_url() -> str:
+def build_login_url(state: Optional[str] = None) -> str:
     if not settings.upstox_api_key or not settings.upstox_redirect_uri:
         raise UpstoxError(
             "UPSTOX_API_KEY and UPSTOX_REDIRECT_URI must be set in .env.",
             status_code=400,
         )
-    params = urlencode(
-        {
-            "response_type": "code",
-            "client_id": settings.upstox_api_key,
-            "redirect_uri": settings.upstox_redirect_uri,
-        }
-    )
-    return f"{UPSTOX_AUTH_URL}?{params}"
+    query: dict[str, str] = {
+        "response_type": "code",
+        "client_id": settings.upstox_api_key,
+        "redirect_uri": settings.upstox_redirect_uri,
+    }
+    if state:
+        query["state"] = state
+    return f"{UPSTOX_AUTH_URL}?{urlencode(query)}"
 
 
 def _today_ist_str() -> str:
@@ -168,12 +169,19 @@ def save_analytics_token(
     key = encryption_key if encryption_key is not None else settings.encryption_key
     enc = encrypt_secret(cleaned, key)
     _set_setting(db, ANALYTICS_TOKEN_KEY, enc)
+    _set_setting(db, ANALYTICS_TOKEN_INVALID_KEY, None)
     db.commit()
     return mask_last4(cleaned) or ""
 
 
 def clear_analytics_token(db: Session) -> None:
     _set_setting(db, ANALYTICS_TOKEN_KEY, None)
+    _set_setting(db, ANALYTICS_TOKEN_INVALID_KEY, None)
+    db.commit()
+
+
+def mark_analytics_token_invalid(db: Session, invalid: bool = True) -> None:
+    _set_setting(db, ANALYTICS_TOKEN_INVALID_KEY, "1" if invalid else None)
     db.commit()
 
 
@@ -182,7 +190,7 @@ def get_active_token(
     encryption_key: Optional[str] = None,
     now_ist: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """Select the active Upstox token: Analytics Token first, else valid Daily OAuth token."""
+    """Select the active Upstox token: Analytics Token first (unless marked invalid), else valid Daily OAuth token."""
     key = encryption_key if encryption_key is not None else settings.encryption_key
     analytics_row = db.get(AppSetting, ANALYTICS_TOKEN_KEY)
     analytics_token = decrypt_secret(analytics_row.value if analytics_row else None, key)
@@ -190,14 +198,17 @@ def get_active_token(
         env_token = (settings.upstox_analytics_token or "").strip()
         analytics_token = env_token or None
     analytics_masked = mask_last4(analytics_token)
+    invalid_row = db.get(AppSetting, ANALYTICS_TOKEN_INVALID_KEY)
+    analytics_invalid = bool(analytics_token and invalid_row and invalid_row.value == "1")
 
-    if analytics_token:
+    if analytics_token and not analytics_invalid:
         return {
             "token": analytics_token,
             "mode": "analytics",
             "expires_at_ist": None,
             "needs_relogin": False,
             "analytics_masked": analytics_masked,
+            "analytics_invalid": False,
         }
 
     token_row = db.get(AppSetting, TOKEN_KEY)
@@ -209,10 +220,11 @@ def get_active_token(
     if not daily_token:
         return {
             "token": None,
-            "mode": "none",
+            "mode": "analytics_invalid" if analytics_invalid else "none",
             "expires_at_ist": None,
             "needs_relogin": True,
-            "analytics_masked": None,
+            "analytics_masked": analytics_masked,
+            "analytics_invalid": analytics_invalid,
         }
 
     now = now_ist or datetime.now(IST)
@@ -237,7 +249,8 @@ def get_active_token(
             "mode": "expired",
             "expires_at_ist": expires_str,
             "needs_relogin": True,
-            "analytics_masked": None,
+            "analytics_masked": analytics_masked,
+            "analytics_invalid": analytics_invalid,
         }
 
     return {
@@ -245,7 +258,8 @@ def get_active_token(
         "mode": "daily",
         "expires_at_ist": expires_str,
         "needs_relogin": False,
-        "analytics_masked": None,
+        "analytics_masked": analytics_masked,
+        "analytics_invalid": analytics_invalid,
     }
 
 
@@ -260,6 +274,7 @@ def get_token_status(db: Session) -> dict[str, Any]:
         "mode": active["mode"],
         "expires_at_ist": active["expires_at_ist"],
         "analytics_masked": active["analytics_masked"],
+        "analytics_invalid": active.get("analytics_invalid", False),
         "token": active["token"],
     }
 
@@ -581,238 +596,6 @@ async def fetch_nearest_expiry(
             await http.aclose()
 
 
-async def fetch_ltp_batch(
-    access_token: str,
-    instrument_keys: list[str],
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, float]:
-    """Fetch last_price for up to 500 instrument keys per Upstox LTP request."""
-    if not instrument_keys:
-        return {}
-
-    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
-    results: dict[str, float] = {}
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=10.0)
-    try:
-        for batch in chunk_keys(unique_keys, max_size=500):
-            record_upstox_call()
-            resp = await http.get(
-                UPSTOX_LTP_URL,
-                params={"instrument_key": ",".join(batch)},
-                headers=headers,
-            )
-            payload = _handle_upstox_response(resp)
-            data = payload.get("data") or {}
-            for dict_key, item in data.items():
-                if not isinstance(item, dict):
-                    continue
-                ltp_raw = item.get("last_price")
-                if ltp_raw is None:
-                    continue
-                token = str(item.get("instrument_token") or dict_key)
-                results[token] = float(ltp_raw)
-                # Also map colon-normalized form if needed
-                if dict_key not in results:
-                    results[dict_key] = float(ltp_raw)
-        return results
-    except httpx.HTTPError as exc:
-        raise UpstoxError(f"Network error fetching LTP batch: {exc}") from exc
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-def _parse_last_trade_time(raw_val: Any) -> Optional[datetime]:
-    if raw_val is None or raw_val == "":
-        return None
-    if isinstance(raw_val, (int, float)):
-        sec = raw_val / 1000.0 if raw_val > 1e10 else float(raw_val)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
-    text = str(raw_val).strip()
-    if text.isdigit() and len(text) >= 10:
-        num = int(text)
-        sec = num / 1000.0 if num > 1e10 else float(num)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-    except ValueError:
-        return None
-
-
-async def fetch_quotes_batch(
-    access_token: str,
-    instrument_keys: list[str],
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, dict[str, Any]]:
-    """Fetch full market quotes (ltp, oi, volume, last_trade_time) in batches <= 500."""
-    if not instrument_keys:
-        return {}
-    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
-    results: dict[str, dict[str, Any]] = {}
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=10.0)
-    try:
-        for batch in chunk_keys(unique_keys, max_size=500):
-            record_upstox_call()
-            resp = await http.get(
-                UPSTOX_QUOTES_URL,
-                params={"instrument_key": ",".join(batch)},
-                headers=headers,
-            )
-            if resp.status_code >= 400:
-                continue
-            data = resp.json().get("data") or {}
-            for dict_key, item in data.items():
-                if not isinstance(item, dict):
-                    continue
-                token = str(item.get("instrument_token") or dict_key)
-                parsed = {
-                    "ltp": float(item["last_price"]) if item.get("last_price") is not None else None,
-                    "oi": int(float(item["oi"])) if item.get("oi") is not None else None,
-                    "volume": int(float(item["volume"])) if item.get("volume") is not None else None,
-                    "last_trade_time": _parse_last_trade_time(item.get("last_trade_time")),
-                }
-                results[token] = parsed
-                if dict_key not in results:
-                    results[dict_key] = parsed
-        return results
-    except Exception:
-        return results
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-async def fetch_typical_monthly_move(
-    access_token: str,
-    instrument_key: str,
-    client: Optional[httpx.AsyncClient] = None,
-) -> Optional[float]:
-    """Return median monthly % move over up to 12 recent months from Upstox historical candles."""
-    if not instrument_key:
-        return None
-    now = time.monotonic()
-    cached = _MONTHLY_MOVE_CACHE.get(instrument_key)
-    if cached is not None and (now - cached[0]) < _MONTHLY_MOVE_CACHE_TTL:
-        return cached[1]
-
-    to_date = datetime.now(IST).strftime("%Y-%m-%d")
-    url = f"{UPSTOX_HIST_CANDLE_URL}/{quote(instrument_key, safe='')}/month/{to_date}"
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=8.0)
-    try:
-        record_upstox_call()
-        resp = await http.get(url, headers=headers)
-        if resp.status_code >= 400:
-            _MONTHLY_MOVE_CACHE[instrument_key] = (now, None)
-            return None
-        candles = (resp.json().get("data") or {}).get("candles") or []
-        moves: list[float] = []
-        for c in candles[:12]:
-            if isinstance(c, list) and len(c) >= 5:
-                op = float(c[1])
-                cl = float(c[4])
-                if op > 0:
-                    moves.append(abs(cl - op) / op * 100.0)
-        val = round(statistics.median(moves), 2) if moves else None
-        _MONTHLY_MOVE_CACHE[instrument_key] = (now, val)
-        return val
-    except Exception:
-        _MONTHLY_MOVE_CACHE[instrument_key] = (now, None)
-        return None
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-async def probe_token_capabilities(
-    access_token: str,
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, Any]:
-    """Test LTP, option chain, and margin endpoints to report which ones the token allows."""
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=8.0)
-
-    async def _probe(coro) -> dict[str, Any]:
-        try:
-            record_upstox_call()
-            resp = await coro
-            if resp.status_code < 400:
-                return {"allowed": True, "error": None}
-            return {"allowed": False, "error": f"HTTP {resp.status_code}: {resp.text[:160]}"}
-        except Exception as exc:
-            return {"allowed": False, "error": str(exc)}
-
-    try:
-        ltp_res = await _probe(
-            http.get(
-                UPSTOX_LTP_URL,
-                params={"instrument_key": NIFTY_INSTRUMENT_KEY},
-                headers=headers,
-            )
-        )
-        chain_res = await _probe(
-            http.get(
-                UPSTOX_CONTRACTS_URL,
-                params={"instrument_key": NIFTY_INSTRUMENT_KEY},
-                headers=headers,
-            )
-        )
-        margin_res = await _probe(
-            http.post(
-                UPSTOX_MARGIN_URL,
-                json={
-                    "instruments": [
-                        {
-                            "instrument_key": "NSE_EQ|INE002A01018",
-                            "quantity": 1,
-                            "transaction_type": "BUY",
-                            "product": "D",
-                        }
-                    ]
-                },
-                headers={**headers, "Content-Type": "application/json"},
-            )
-        )
-        allowed_list = [
-            name
-            for name, res in (
-                ("ltp", ltp_res),
-                ("option_chain", chain_res),
-                ("margin", margin_res),
-            )
-            if res["allowed"]
-        ]
-        return {
-            "ok": ltp_res["allowed"],
-            "ltp": ltp_res,
-            "option_chain": chain_res,
-            "margin": margin_res,
-            "allowed_list": allowed_list,
-        }
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
 def parse_upstox_option_chain(
     payload: dict[str, Any], fallback_expiry: Optional[str] = None
 ) -> tuple[list[OptionRowIn], Optional[float], Optional[str]]:
@@ -881,238 +664,6 @@ async def fetch_option_chain(
         return items, spot, resolved
     except httpx.HTTPError as exc:
         raise UpstoxError(f"Network error fetching option chain: {exc}") from exc
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-async def fetch_ltp_batch(
-    access_token: str,
-    instrument_keys: list[str],
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, float]:
-    """Fetch last_price for up to 500 instrument keys per Upstox LTP request."""
-    if not instrument_keys:
-        return {}
-
-    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
-    results: dict[str, float] = {}
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=10.0)
-    try:
-        for batch in chunk_keys(unique_keys, max_size=500):
-            record_upstox_call()
-            resp = await http.get(
-                UPSTOX_LTP_URL,
-                params={"instrument_key": ",".join(batch)},
-                headers=headers,
-            )
-            payload = _handle_upstox_response(resp)
-            data = payload.get("data") or {}
-            for dict_key, item in data.items():
-                if not isinstance(item, dict):
-                    continue
-                ltp_raw = item.get("last_price")
-                if ltp_raw is None:
-                    continue
-                token = str(item.get("instrument_token") or dict_key)
-                results[token] = float(ltp_raw)
-                # Also map colon-normalized form if needed
-                if dict_key not in results:
-                    results[dict_key] = float(ltp_raw)
-        return results
-    except httpx.HTTPError as exc:
-        raise UpstoxError(f"Network error fetching LTP batch: {exc}") from exc
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-def _parse_last_trade_time(raw_val: Any) -> Optional[datetime]:
-    if raw_val is None or raw_val == "":
-        return None
-    if isinstance(raw_val, (int, float)):
-        sec = raw_val / 1000.0 if raw_val > 1e10 else float(raw_val)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
-    text = str(raw_val).strip()
-    if text.isdigit() and len(text) >= 10:
-        num = int(text)
-        sec = num / 1000.0 if num > 1e10 else float(num)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-    except ValueError:
-        return None
-
-
-async def fetch_quotes_batch(
-    access_token: str,
-    instrument_keys: list[str],
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, dict[str, Any]]:
-    """Fetch full market quotes (ltp, oi, volume, last_trade_time) in batches <= 500."""
-    if not instrument_keys:
-        return {}
-    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
-    results: dict[str, dict[str, Any]] = {}
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=10.0)
-    try:
-        for batch in chunk_keys(unique_keys, max_size=500):
-            record_upstox_call()
-            resp = await http.get(
-                UPSTOX_QUOTES_URL,
-                params={"instrument_key": ",".join(batch)},
-                headers=headers,
-            )
-            if resp.status_code >= 400:
-                continue
-            data = resp.json().get("data") or {}
-            for dict_key, item in data.items():
-                if not isinstance(item, dict):
-                    continue
-                token = str(item.get("instrument_token") or dict_key)
-                parsed = {
-                    "ltp": float(item["last_price"]) if item.get("last_price") is not None else None,
-                    "oi": int(float(item["oi"])) if item.get("oi") is not None else None,
-                    "volume": int(float(item["volume"])) if item.get("volume") is not None else None,
-                    "last_trade_time": _parse_last_trade_time(item.get("last_trade_time")),
-                }
-                results[token] = parsed
-                if dict_key not in results:
-                    results[dict_key] = parsed
-        return results
-    except Exception:
-        return results
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-async def fetch_typical_monthly_move(
-    access_token: str,
-    instrument_key: str,
-    client: Optional[httpx.AsyncClient] = None,
-) -> Optional[float]:
-    """Return median monthly % move over up to 12 recent months from Upstox historical candles."""
-    if not instrument_key:
-        return None
-    now = time.monotonic()
-    cached = _MONTHLY_MOVE_CACHE.get(instrument_key)
-    if cached is not None and (now - cached[0]) < _MONTHLY_MOVE_CACHE_TTL:
-        return cached[1]
-
-    to_date = datetime.now(IST).strftime("%Y-%m-%d")
-    url = f"{UPSTOX_HIST_CANDLE_URL}/{quote(instrument_key, safe='')}/month/{to_date}"
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=8.0)
-    try:
-        record_upstox_call()
-        resp = await http.get(url, headers=headers)
-        if resp.status_code >= 400:
-            _MONTHLY_MOVE_CACHE[instrument_key] = (now, None)
-            return None
-        candles = (resp.json().get("data") or {}).get("candles") or []
-        moves: list[float] = []
-        for c in candles[:12]:
-            if isinstance(c, list) and len(c) >= 5:
-                op = float(c[1])
-                cl = float(c[4])
-                if op > 0:
-                    moves.append(abs(cl - op) / op * 100.0)
-        val = round(statistics.median(moves), 2) if moves else None
-        _MONTHLY_MOVE_CACHE[instrument_key] = (now, val)
-        return val
-    except Exception:
-        _MONTHLY_MOVE_CACHE[instrument_key] = (now, None)
-        return None
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-async def probe_token_capabilities(
-    access_token: str,
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, Any]:
-    """Test LTP, option chain, and margin endpoints to report which ones the token allows."""
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=8.0)
-
-    async def _probe(coro) -> dict[str, Any]:
-        try:
-            record_upstox_call()
-            resp = await coro
-            if resp.status_code < 400:
-                return {"allowed": True, "error": None}
-            return {"allowed": False, "error": f"HTTP {resp.status_code}: {resp.text[:160]}"}
-        except Exception as exc:
-            return {"allowed": False, "error": str(exc)}
-
-    try:
-        ltp_res = await _probe(
-            http.get(
-                UPSTOX_LTP_URL,
-                params={"instrument_key": NIFTY_INSTRUMENT_KEY},
-                headers=headers,
-            )
-        )
-        chain_res = await _probe(
-            http.get(
-                UPSTOX_CONTRACTS_URL,
-                params={"instrument_key": NIFTY_INSTRUMENT_KEY},
-                headers=headers,
-            )
-        )
-        margin_res = await _probe(
-            http.post(
-                UPSTOX_MARGIN_URL,
-                json={
-                    "instruments": [
-                        {
-                            "instrument_key": "NSE_EQ|INE002A01018",
-                            "quantity": 1,
-                            "transaction_type": "BUY",
-                            "product": "D",
-                        }
-                    ]
-                },
-                headers={**headers, "Content-Type": "application/json"},
-            )
-        )
-        allowed_list = [
-            name
-            for name, res in (
-                ("ltp", ltp_res),
-                ("option_chain", chain_res),
-                ("margin", margin_res),
-            )
-            if res["allowed"]
-        ]
-        return {
-            "ok": ltp_res["allowed"],
-            "ltp": ltp_res,
-            "option_chain": chain_res,
-            "margin": margin_res,
-            "allowed_list": allowed_list,
-        }
     finally:
         if owns_client:
             await http.aclose()
@@ -1248,233 +799,3 @@ async def fetch_sell_margin(
     return res.get(instrument_key)
 
 
-async def fetch_ltp_batch(
-    access_token: str,
-    instrument_keys: list[str],
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, float]:
-    """Fetch last_price for up to 500 instrument keys per Upstox LTP request."""
-    if not instrument_keys:
-        return {}
-
-    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
-    results: dict[str, float] = {}
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=10.0)
-    try:
-        for batch in chunk_keys(unique_keys, max_size=500):
-            record_upstox_call()
-            resp = await http.get(
-                UPSTOX_LTP_URL,
-                params={"instrument_key": ",".join(batch)},
-                headers=headers,
-            )
-            payload = _handle_upstox_response(resp)
-            data = payload.get("data") or {}
-            for dict_key, item in data.items():
-                if not isinstance(item, dict):
-                    continue
-                ltp_raw = item.get("last_price")
-                if ltp_raw is None:
-                    continue
-                token = str(item.get("instrument_token") or dict_key)
-                results[token] = float(ltp_raw)
-                # Also map colon-normalized form if needed
-                if dict_key not in results:
-                    results[dict_key] = float(ltp_raw)
-        return results
-    except httpx.HTTPError as exc:
-        raise UpstoxError(f"Network error fetching LTP batch: {exc}") from exc
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-def _parse_last_trade_time(raw_val: Any) -> Optional[datetime]:
-    if raw_val is None or raw_val == "":
-        return None
-    if isinstance(raw_val, (int, float)):
-        sec = raw_val / 1000.0 if raw_val > 1e10 else float(raw_val)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
-    text = str(raw_val).strip()
-    if text.isdigit() and len(text) >= 10:
-        num = int(text)
-        sec = num / 1000.0 if num > 1e10 else float(num)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-    except ValueError:
-        return None
-
-
-async def fetch_quotes_batch(
-    access_token: str,
-    instrument_keys: list[str],
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, dict[str, Any]]:
-    """Fetch full market quotes (ltp, oi, volume, last_trade_time) in batches <= 500."""
-    if not instrument_keys:
-        return {}
-    unique_keys = list(dict.fromkeys(k for k in instrument_keys if k))
-    results: dict[str, dict[str, Any]] = {}
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=10.0)
-    try:
-        for batch in chunk_keys(unique_keys, max_size=500):
-            record_upstox_call()
-            resp = await http.get(
-                UPSTOX_QUOTES_URL,
-                params={"instrument_key": ",".join(batch)},
-                headers=headers,
-            )
-            if resp.status_code >= 400:
-                continue
-            data = resp.json().get("data") or {}
-            for dict_key, item in data.items():
-                if not isinstance(item, dict):
-                    continue
-                token = str(item.get("instrument_token") or dict_key)
-                parsed = {
-                    "ltp": float(item["last_price"]) if item.get("last_price") is not None else None,
-                    "oi": int(float(item["oi"])) if item.get("oi") is not None else None,
-                    "volume": int(float(item["volume"])) if item.get("volume") is not None else None,
-                    "last_trade_time": _parse_last_trade_time(item.get("last_trade_time")),
-                }
-                results[token] = parsed
-                if dict_key not in results:
-                    results[dict_key] = parsed
-        return results
-    except Exception:
-        return results
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-async def fetch_typical_monthly_move(
-    access_token: str,
-    instrument_key: str,
-    client: Optional[httpx.AsyncClient] = None,
-) -> Optional[float]:
-    """Return median monthly % move over up to 12 recent months from Upstox historical candles."""
-    if not instrument_key:
-        return None
-    now = time.monotonic()
-    cached = _MONTHLY_MOVE_CACHE.get(instrument_key)
-    if cached is not None and (now - cached[0]) < _MONTHLY_MOVE_CACHE_TTL:
-        return cached[1]
-
-    to_date = datetime.now(IST).strftime("%Y-%m-%d")
-    url = f"{UPSTOX_HIST_CANDLE_URL}/{quote(instrument_key, safe='')}/month/{to_date}"
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
-
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=8.0)
-    try:
-        record_upstox_call()
-        resp = await http.get(url, headers=headers)
-        if resp.status_code >= 400:
-            _MONTHLY_MOVE_CACHE[instrument_key] = (now, None)
-            return None
-        candles = (resp.json().get("data") or {}).get("candles") or []
-        moves: list[float] = []
-        for c in candles[:12]:
-            if isinstance(c, list) and len(c) >= 5:
-                op = float(c[1])
-                cl = float(c[4])
-                if op > 0:
-                    moves.append(abs(cl - op) / op * 100.0)
-        val = round(statistics.median(moves), 2) if moves else None
-        _MONTHLY_MOVE_CACHE[instrument_key] = (now, val)
-        return val
-    except Exception:
-        _MONTHLY_MOVE_CACHE[instrument_key] = (now, None)
-        return None
-    finally:
-        if owns_client:
-            await http.aclose()
-
-
-async def probe_token_capabilities(
-    access_token: str,
-    client: Optional[httpx.AsyncClient] = None,
-) -> dict[str, Any]:
-    """Test LTP, option chain, and margin endpoints to report which ones the token allows."""
-    headers = {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {access_token}",
-    }
-    owns_client = client is None
-    http = client or httpx.AsyncClient(timeout=8.0)
-
-    async def _probe(coro) -> dict[str, Any]:
-        try:
-            record_upstox_call()
-            resp = await coro
-            if resp.status_code < 400:
-                return {"allowed": True, "error": None}
-            return {"allowed": False, "error": f"HTTP {resp.status_code}: {resp.text[:160]}"}
-        except Exception as exc:
-            return {"allowed": False, "error": str(exc)}
-
-    try:
-        ltp_res = await _probe(
-            http.get(
-                UPSTOX_LTP_URL,
-                params={"instrument_key": NIFTY_INSTRUMENT_KEY},
-                headers=headers,
-            )
-        )
-        chain_res = await _probe(
-            http.get(
-                UPSTOX_CONTRACTS_URL,
-                params={"instrument_key": NIFTY_INSTRUMENT_KEY},
-                headers=headers,
-            )
-        )
-        margin_res = await _probe(
-            http.post(
-                UPSTOX_MARGIN_URL,
-                json={
-                    "instruments": [
-                        {
-                            "instrument_key": "NSE_EQ|INE002A01018",
-                            "quantity": 1,
-                            "transaction_type": "BUY",
-                            "product": "D",
-                        }
-                    ]
-                },
-                headers={**headers, "Content-Type": "application/json"},
-            )
-        )
-        allowed_list = [
-            name
-            for name, res in (
-                ("ltp", ltp_res),
-                ("option_chain", chain_res),
-                ("margin", margin_res),
-            )
-            if res["allowed"]
-        ]
-        return {
-            "ok": ltp_res["allowed"],
-            "ltp": ltp_res,
-            "option_chain": chain_res,
-            "margin": margin_res,
-            "allowed_list": allowed_list,
-        }
-    finally:
-        if owns_client:
-            await http.aclose()

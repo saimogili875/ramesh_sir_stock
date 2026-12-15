@@ -221,11 +221,12 @@ def be_move_pct(
     return (spot - be) / spot * 100.0
 
 
-def break_even_pct(be: Optional[float], spot: Optional[float]) -> Optional[float]:
-    """Return signed percentage distance from spot to CE break-even; None if missing."""
-    if be is None or spot is None or spot <= 0:
-        return None
-    return round((be - spot) / spot * 100.0, 2)
+def break_even_pct(
+    be: Optional[float], spot: Optional[float], option_type: str = "CE"
+) -> Optional[float]:
+    """Return signed percentage distance from spot to break-even (CE or PE); None if missing."""
+    raw = be_move_pct(option_type, be, spot)
+    return round(raw, 2) if raw is not None else None
 
 
 def is_price_suspect(
@@ -250,6 +251,21 @@ def estimate_charges(
     if amount is None:
         return None
     return round(brokerage_per_order + (amount * rate_pct / 100.0), 2)
+
+
+def estimate_roundtrip_charges(
+    entry_amount: Optional[float],
+    exit_amount: Optional[float],
+    brokerage_per_order: float = 20.0,
+    rate_pct: float = 0.1,
+) -> Optional[float]:
+    """Return estimated brokerage + statutory charges for both entry and exit orders."""
+    if entry_amount is None:
+        return None
+    entry_chg = brokerage_per_order + (entry_amount * rate_pct / 100.0)
+    exit_val = exit_amount if (exit_amount is not None and exit_amount > 0) else 0.0
+    exit_chg = (brokerage_per_order + (exit_val * rate_pct / 100.0)) if exit_val > 0 else 0.0
+    return round(entry_chg + exit_chg, 2)
 
 
 def beyond_be_target(
@@ -280,20 +296,23 @@ def classify_option(
     roi_min: float = 6.0,
     side: str = "BUY",
     margin: Optional[float] = None,
+    be_max: Optional[float] = None,
 ) -> str:
     """Classify an option contract as QUALIFIED, PARTIAL, REJECTED, or NO DATA.
 
     In SELL mode, if margin is missing (None), returns NO DATA instead of REJECTED.
-    In BUY mode, if BE % is below be_min and ROI % is None, returns REJECTED immediately.
+    When ROI % is None (target missing), always returns NO DATA.
+    BE rule is side-aware: SELL requires be_pct >= be_min; BUY uses be_pct <= be_max when set.
     """
     norm_side = side.strip().upper()
     if norm_side == "SELL" and margin is None:
         return "NO DATA"
-    if be_pct is None:
+    if be_pct is None or roi_pct is None:
         return "NO DATA"
-    be_ok = be_pct >= be_min
-    if roi_pct is None:
-        return "REJECTED" if not be_ok else "NO DATA"
+    if norm_side == "BUY" and be_max is not None:
+        be_ok = be_pct <= be_max
+    else:
+        be_ok = be_pct >= be_min
     roi_ok = roi_pct >= roi_min
     if be_ok and roi_ok:
         return "QUALIFIED"

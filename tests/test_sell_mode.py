@@ -20,7 +20,7 @@ from app import upstox as upstox_module
 from app.database import Base, get_db
 from app.main import app, login_limiter, stock_poller
 from app.upstox import fetch_sell_margins, reset_margin_cache, reset_upstox_call_stats
-from helpers import TEST_ADMIN_PASS, TEST_ADMIN_USER, authenticate_client
+from helpers import TEST_ADMIN_PASS, TEST_ADMIN_USER, authenticate_client, complete_upstox_oauth
 
 
 @pytest.fixture()
@@ -103,7 +103,7 @@ def test_sell_mode_on_demand_paging_and_scenarios(client: TestClient, monkeypatc
         return "tok-123"
 
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
-    client.get("/auth/callback?code=abc", follow_redirects=False)
+    complete_upstox_oauth(client, code="abc")
     monkeypatch.setattr(main_module, "is_market_open", lambda: True)
 
     # Seed 4 stock rows with instrument_key
@@ -211,8 +211,8 @@ def test_playwright_sell_mode_smoke(monkeypatch):
 
         with TestClient(app) as c:
             authenticate_client(c)
-            auth_resp = c.get("/auth/callback?code=pw", follow_redirects=False)
-            assert auth_resp.headers["location"] == "/?auth=ok"
+            auth_resp = complete_upstox_oauth(c, code="pw")
+            assert auth_resp.headers["location"] == "/stocks?auth=ok"
             assert c.get("/auth/status").json()["connected"] is True
             c.post(
                 "/api/stocks/manual",

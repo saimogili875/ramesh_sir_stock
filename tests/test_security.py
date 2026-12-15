@@ -247,10 +247,67 @@ def test_invalid_bcrypt_hash_logs_warning_and_returns_401(raw_client, monkeypatc
             **{**main_module.settings.__dict__, "admin_password_hash": "plain-or-broken"}
         ),
     )
-    resp = client.post(
+    for _ in range(6):
+        resp = client.post(
+            "/login",
+            data={"username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 401
+        assert "Server login is misconfigured" in resp.text
+
+
+def test_secure_cookie_uses_scheme_and_trust_proxy(raw_client, monkeypatch):
+    client, _ = raw_client
+
+    # Plain HTTP (even with X-Forwarded-Proto when TRUST_PROXY=false) -> no Secure flag
+    resp_http = client.post(
         "/login",
         data={"username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS},
+        headers={"X-Forwarded-Proto": "https", "Host": "192.168.1.50:8005"},
         follow_redirects=False,
     )
-    assert resp.status_code == 401
-    assert "Invalid username or password" in resp.text
+    assert resp_http.status_code == 302
+    assert "secure" not in resp_http.headers.get("set-cookie", "").lower()
+
+    # With TRUST_PROXY=true and X-Forwarded-Proto=https -> Secure flag IS set
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        type(main_module.settings)(**{**main_module.settings.__dict__, "trust_proxy": True}),
+    )
+    resp_https = client.post(
+        "/login",
+        data={"username": TEST_ADMIN_USER, "password": TEST_ADMIN_PASS},
+        headers={"X-Forwarded-Proto": "https", "Host": "app.onrender.com"},
+        follow_redirects=False,
+    )
+    assert resp_https.status_code == 302
+    assert "secure" in resp_https.headers.get("set-cookie", "").lower()
+
+    # /auth/login without admin session redirects 302 to /login (not 401 JSON)
+    auth_redirect = client.get("/auth/login", follow_redirects=False)
+    assert auth_redirect.status_code == 302
+    assert auth_redirect.headers["location"] == "/login"
+
+
+def test_analytics_token_401_falls_back_and_surfaces_invalid(raw_client, monkeypatch):
+    from app.upstox import get_active_token, mark_analytics_token_invalid, save_access_token, save_analytics_token
+
+    main_module.stock_poller.last_warning = None
+    client, _ = raw_client
+    authenticate_client(client)
+    db = main_module._open_db_session()
+    try:
+        save_analytics_token(db, "bad-analytics-tok")
+        save_access_token(db, "good-daily-tok")
+        mark_analytics_token_invalid(db, True)
+        active = get_active_token(db)
+        assert active["token"] == "good-daily-tok"
+        assert active["analytics_invalid"] is True
+    finally:
+        main_module._close_db_session(db)
+
+    res = client.get("/api/stocks/options").json()
+    assert res["analytics_invalid"] is True
+    assert "Analytics token invalid" in (res.get("warning") or "")

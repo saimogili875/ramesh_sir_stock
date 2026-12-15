@@ -15,7 +15,7 @@ from app import main as main_module
 from app.database import Base, get_db
 from app.main import app, login_limiter, poll_upstox_once, poller
 from app.upstox import UpstoxError, parse_upstox_option_chain, reset_upstox_call_stats
-from helpers import authenticate_client
+from helpers import authenticate_client, complete_upstox_oauth
 
 
 @pytest.fixture()
@@ -72,9 +72,14 @@ def test_auth_callback_and_status(client: TestClient, monkeypatch):
 
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
 
-    resp = client.get("/auth/callback?code=test-code", follow_redirects=False)
+    # Missing/invalid state is rejected and redirects to /stocks?auth_error=...
+    bad = client.get("/auth/callback?code=test-code", follow_redirects=False)
+    assert bad.status_code == 307
+    assert bad.headers["location"].startswith("/stocks?auth_error=")
+
+    resp = complete_upstox_oauth(client, code="test-code")
     assert resp.status_code == 307
-    assert resp.headers["location"] == "/?auth=ok"
+    assert resp.headers["location"] == "/stocks?auth=ok"
 
     status = client.get("/auth/status").json()
     assert status["connected"] is True
@@ -100,7 +105,7 @@ def test_upstox_fetch_success_and_error_handling(client: TestClient, monkeypatch
         return "daily-token-123"
 
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
-    client.get("/auth/callback?code=abc", follow_redirects=False)
+    complete_upstox_oauth(client, code="abc")
 
     # 1) Successful fetch
     async def fake_fetch(access_token: str, expiry_date=None):
@@ -189,7 +194,7 @@ def test_two_ws_clients_cause_only_one_upstox_fetch_per_poll_cycle(client: TestC
         return "daily-token-123"
 
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
-    client.get("/auth/callback?code=abc", follow_redirects=False)
+    complete_upstox_oauth(client, code="abc")
     monkeypatch.setattr(main_module, "is_market_open", lambda: True)
 
     fetch_calls = 0
@@ -244,7 +249,7 @@ def test_poller_429_backoff_and_401_relogin(client: TestClient, monkeypatch):
         return "daily-token-123"
 
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
-    client.get("/auth/callback?code=abc", follow_redirects=False)
+    complete_upstox_oauth(client, code="abc")
     monkeypatch.setattr(main_module, "is_market_open", lambda: True)
 
     async def fake_rate_limit(access_token: str, expiry_date=None):

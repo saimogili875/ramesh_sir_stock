@@ -59,8 +59,10 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    - `DEBUG=false` (disables `/docs`, `/redoc`, `/openapi.json` when false)
    - `LEGACY_PAGES_ENABLED=false` (`/` redirects to `/stocks`, `/trades` disabled)
    - `TRADING_ENABLED=false` (read-only mode; no order execution)
-   - `LOT_SIZE=65` (default Nifty lot size, configurable)
-   - `BE_MIN_PCT=10` (minimum Break-Even distance % for `QUALIFIED`)
+   - `LOT_SIZE=65` (fallback Nifty lot size when instrument data is unavailable; `/stocks` reads lot size per symbol from NSE instruments)
+   - `BE_MIN_PCT=10` (minimum signed Break-Even distance % for `QUALIFIED`; used for `SELL`, and for `BUY` when `BE_MAX_PCT` is unset)
+   - `BE_MAX_PCT=` (optional maximum signed Break-Even % for `BUY` `QUALIFIED`; default unset/none)
+   - `TRUST_PROXY=false` (set `true` on Render/behind a reverse proxy to honour `X-Forwarded-For` and `X-Forwarded-Proto`)
    - `ROI_MIN_PCT=6` (minimum ROI % at Target Nifty for `QUALIFIED`)
    - `DEFAULT_MOVE_PCT=15` (directional default % move on `/stocks` when Target Price is blank: CE up, PE down)
    - `EXTRA_MOVE_PCT=5` (extra % of spot beyond break-even when Target mode is `Beyond break-even`)
@@ -91,7 +93,7 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
 The option chain table displays:
 `Strike | CE/PE | LTP | BE | BE % | ROI % | Margin | Class`
 
-- **BE %**: `abs(BE - nifty_spot) / nifty_spot * 100`
+- **BE %**: Signed move needed to break even (`CE: (BE - spot) / spot * 100`, `PE: (spot - BE) / spot * 100`; negative = already in the money)
 - **ROI %**: `(value_at_target - LTP) / LTP * 100` (requires **Target Nifty**)
 - **Margin**: `LTP * lot_size` for `BUY`; Upstox SPAN margin (when available) or `—` for `SELL`
 - **Class**:

@@ -60,6 +60,7 @@ class OptionsResponse(BaseModel):
     market_label: str
     lot_size: int
     be_min: float = 10.0
+    be_max: Optional[float] = None
     roi_min: float = 6.0
     side: str = "BUY"
     sell_scenario: str = "flat"
@@ -161,6 +162,8 @@ class StockOptionRowComputed(BaseModel):
     last_trade_time: Optional[str] = None
     est_charges: Optional[float] = None
     total_cost_with_charges: Optional[float] = None
+    net_profit: Optional[float] = None
+    net_roi_pct: Optional[float] = None
     move_pct_used: Optional[float] = None
     no_data_reason: Optional[str] = None
     target_used: Optional[float] = None
@@ -177,6 +180,7 @@ class StockOptionsResponse(BaseModel):
     market_open: bool
     market_label: str
     be_min: float = 10.0
+    be_max: Optional[float] = None
     roi_min: float = 6.0
     default_move_pct: float = 15.0
     target_mode: str = "fixed"
@@ -194,6 +198,7 @@ class StockOptionsResponse(BaseModel):
     target_price: Optional[float]
     total_matching: int = 0
     total_rows: int = 0
+    stale_hidden_count: int = 0
     page: int = 1
     page_size: int = 50
     stocks_loaded: int = 0
@@ -206,6 +211,7 @@ class StockOptionsResponse(BaseModel):
     throttled: bool = False
     upstox_connected: bool = False
     needs_relogin: bool = False
+    analytics_invalid: bool = False
     instruments_loading: bool = False
     instruments_updated_at: Optional[str] = None
     data_incomplete: bool = False
