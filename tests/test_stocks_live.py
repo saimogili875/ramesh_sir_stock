@@ -249,8 +249,8 @@ def test_stock_poller_call_budget_429_and_401(client: TestClient, monkeypatch):
     complete_upstox_oauth(client, code="abc")
     monkeypatch.setattr(main_module, "is_market_open", lambda: True)
 
-    # Simulate 80% of call budget used -> throttles HOT tier to 2s
-    monkeypatch.setattr(main_module, "settings", Settings(max_calls_per_30min=100))
+    # Simulate 80% of call budget used -> throttles HOT tier (>= HOT_POLL_SECONDS=10) and slows Nifty poller too
+    monkeypatch.setattr(main_module, "settings", Settings(max_calls_per_30min=100, hot_poll_seconds=10.0, poll_seconds=5.0))
     stock_poller.visible_symbols = {"RELIANCE"}
     for _ in range(80):
         upstox_module.record_upstox_call()
@@ -266,8 +266,11 @@ def test_stock_poller_call_budget_429_and_401(client: TestClient, monkeypatch):
         main_module._close_db_session(db)
 
     assert stock_poller.throttled is True
-    assert stock_poller.effective_hot_poll == 2.0
-    assert stock_poller.backoff_seconds == 2.0
+    assert stock_poller.effective_hot_poll == 20.0
+    assert stock_poller.effective_hot_poll >= main_module.settings.hot_poll_seconds
+    assert main_module.poller.throttled is True
+    assert main_module.poller.effective_poll == 10.0
+    assert stock_poller.backoff_seconds >= 2.0
 
     async def fake_401(token: str, keys: list[str]):
         raise UpstoxError("Unauthorized", status_code=401, needs_relogin=True)

@@ -241,6 +241,11 @@ def test_two_ws_clients_cause_only_one_upstox_fetch_per_poll_cycle(client: TestC
 
 
 def test_poller_429_backoff_and_401_relogin(client: TestClient, monkeypatch):
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        type(main_module.settings)(**{**main_module.settings.__dict__, "poll_seconds": 1.0}),
+    )
     poller.backoff_seconds = 1.0
     poller.needs_relogin = False
     poller.last_warning = None
@@ -307,6 +312,15 @@ def test_relogin_flags_reset_on_oauth_and_analytics_save(client: TestClient, mon
 
 
 def test_background_pollers_have_independent_backoff_timing(client: TestClient, monkeypatch):
+    from app.config import Settings
+
+    default_cfg = Settings()
+    assert default_cfg.poll_seconds == 5.0
+    assert default_cfg.hot_poll_seconds == 10.0
+    assert default_cfg.warm_sweep_seconds == 60.0
+    assert default_cfg.hot_max_stocks == 10
+    assert default_cfg.max_calls_per_30min == 1900
+
     calls = {"nifty": 0, "stocks": 0}
 
     async def fake_nifty(db):
@@ -317,12 +331,21 @@ def test_background_pollers_have_independent_backoff_timing(client: TestClient, 
 
     monkeypatch.setattr(main_module, "poll_upstox_once", fake_nifty)
     monkeypatch.setattr(main_module, "poll_stocks_once", fake_stocks)
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
 
     poller.backoff_seconds = 10.0
     main_module.stock_poller.backoff_seconds = 1.0
 
     db = main_module._open_db_session()
     try:
+        # With NO WebSocket clients connected, neither poller runs
+        main_module.active_ws_clients.clear()
+        asyncio.run(main_module._run_poller_tick(db, 100.0, 0.0, 0.0))
+        assert calls == {"nifty": 0, "stocks": 0}
+        assert main_module.stock_poller.poller_reason == "no active clients"
+
+        # With a WebSocket client connected, independent backoff timing applies
+        main_module.active_ws_clients.add(999)
         n1, s1 = asyncio.run(main_module._run_poller_tick(db, 100.0, 0.0, 0.0))
         assert calls == {"nifty": 1, "stocks": 1}
         assert n1 == pytest.approx(110.0)
@@ -334,4 +357,5 @@ def test_background_pollers_have_independent_backoff_timing(client: TestClient, 
         assert n2 == pytest.approx(110.0)
         assert s2 == pytest.approx(102.0)
     finally:
+        main_module.active_ws_clients.clear()
         main_module._close_db_session(db)

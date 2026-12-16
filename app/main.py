@@ -122,12 +122,15 @@ class PollerState:
     last_error: Optional[str] = None
     last_error_time: Optional[str] = None
     needs_relogin: bool = False
+    throttled: bool = False
+    effective_poll: float = settings.poll_seconds
     backoff_seconds: float = settings.poll_seconds
     active_expiry: Optional[str] = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 poller = PollerState()
+active_ws_clients: set[int] = set()
 
 
 @dataclass
@@ -180,15 +183,25 @@ def select_tier_symbols(
 def _update_call_budget_throttle() -> None:
     calls_30m = get_upstox_call_stats()["calls_last_30m"]
     max_calls = max(1, settings.max_calls_per_30min)
+    base_hot = max(1.0, settings.hot_poll_seconds)
+    base_nifty = max(1.0, settings.poll_seconds)
     if calls_30m >= int(max_calls * 0.90):
         stock_poller.throttled = True
-        stock_poller.effective_hot_poll = 5.0
+        poller.throttled = True
+        stock_poller.effective_hot_poll = max(base_hot, base_hot * 5.0)
+        poller.effective_poll = max(base_nifty, base_nifty * 5.0)
+        poller.backoff_seconds = max(poller.backoff_seconds, poller.effective_poll)
     elif calls_30m >= int(max_calls * 0.75):
         stock_poller.throttled = True
-        stock_poller.effective_hot_poll = 2.0
+        poller.throttled = True
+        stock_poller.effective_hot_poll = max(base_hot, base_hot * 2.0)
+        poller.effective_poll = max(base_nifty, base_nifty * 2.0)
+        poller.backoff_seconds = max(poller.backoff_seconds, poller.effective_poll)
     else:
         stock_poller.throttled = False
+        poller.throttled = False
         stock_poller.effective_hot_poll = settings.hot_poll_seconds
+        poller.effective_poll = settings.poll_seconds
 
 
 async def poll_stocks_once(db: Session) -> None:
@@ -344,6 +357,7 @@ async def poll_upstox_once(db: Session) -> None:
     if poller.lock.locked():
         return
     async with poller.lock:
+        _update_call_budget_throttle()
         if not is_market_open():
             return
         status = get_token_status(db)
@@ -364,7 +378,7 @@ async def poll_upstox_once(db: Session) -> None:
             poller.last_fetch_time = datetime.now(IST).isoformat()
             poller.last_warning = None
             poller.needs_relogin = False
-            poller.backoff_seconds = settings.poll_seconds
+            poller.backoff_seconds = poller.effective_poll
         except UpstoxError as exc:
             poller.last_warning = exc.message
             if exc.needs_relogin:
@@ -418,7 +432,16 @@ async def _run_poller_tick(
     next_nifty_at: float,
     next_stocks_at: float,
 ) -> tuple[float, float]:
-    """Run each poller only when its own schedule/backoff deadline is due."""
+    """Run each poller only when at least one WebSocket client is connected and market is open."""
+    if not active_ws_clients:
+        if not is_market_open():
+            stock_poller.poller_state = "paused"
+            stock_poller.poller_reason = "market closed"
+        else:
+            stock_poller.poller_state = "paused"
+            stock_poller.poller_reason = "no active clients"
+        return next_nifty_at, next_stocks_at
+
     if now >= next_nifty_at:
         await poll_upstox_once(db)
         next_nifty_at = now + max(0.1, poller.backoff_seconds)
@@ -1595,6 +1618,8 @@ async def ws_options(
         await websocket.close(code=1008)
         return
     await websocket.accept()
+    ws_id = id(websocket)
+    active_ws_clients.add(ws_id)
     current_expiry = expiry
     current_target = target_nifty
     current_spot = nifty_spot
@@ -1630,6 +1655,8 @@ async def ws_options(
             await asyncio.sleep(interval)
     except WebSocketDisconnect:
         return
+    finally:
+        active_ws_clients.discard(ws_id)
 
 
 def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str = "manual") -> int:
@@ -2396,6 +2423,8 @@ async def ws_stocks(
         await websocket.close(code=1008)
         return
     await websocket.accept()
+    ws_id = id(websocket)
+    active_ws_clients.add(ws_id)
     current_side = side if side.strip().upper() in ("BUY", "SELL") else "BUY"
     try:
         while True:
@@ -2431,4 +2460,6 @@ async def ws_stocks(
             await asyncio.sleep(interval)
     except WebSocketDisconnect:
         return
+    finally:
+        active_ws_clients.discard(ws_id)
 
