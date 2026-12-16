@@ -9,6 +9,7 @@ import io
 import logging
 import math
 import os
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -289,7 +290,7 @@ async def poll_stocks_once(db: Session) -> None:
             stock_poller.last_error_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if exc.needs_relogin:
                 if status.get("mode") == "analytics":
-                    mark_analytics_token_invalid(db, True)
+                    mark_analytics_token_invalid(db, True, token=status["token"])
                     stock_poller.last_warning = "Analytics token invalid"
                     stock_poller.poller_reason = "Analytics token invalid"
                 else:
@@ -368,7 +369,7 @@ async def poll_upstox_once(db: Session) -> None:
             poller.last_warning = exc.message
             if exc.needs_relogin:
                 if status.get("mode") == "analytics":
-                    mark_analytics_token_invalid(db, True)
+                    mark_analytics_token_invalid(db, True, token=status["token"])
                     poller.last_warning = "Analytics token invalid"
                 else:
                     clear_access_token(db)
@@ -401,13 +402,43 @@ async def _refresh_instruments_loop() -> None:
         await asyncio.sleep(3600)
 
 
+def _reset_relogin_state() -> None:
+    """Clear poller re-login flags and stale auth warnings after saving a new token."""
+    poller.needs_relogin = False
+    poller.last_warning = None
+    stock_poller.needs_relogin = False
+    stock_poller.last_warning = None
+    if stock_poller.poller_reason in ("token expired", "Analytics token invalid"):
+        stock_poller.poller_reason = None
+
+
+async def _run_poller_tick(
+    db: Session,
+    now: float,
+    next_nifty_at: float,
+    next_stocks_at: float,
+) -> tuple[float, float]:
+    """Run each poller only when its own schedule/backoff deadline is due."""
+    if now >= next_nifty_at:
+        await poll_upstox_once(db)
+        next_nifty_at = now + max(0.1, poller.backoff_seconds)
+    if now >= next_stocks_at:
+        await poll_stocks_once(db)
+        next_stocks_at = now + max(0.1, stock_poller.backoff_seconds)
+    return next_nifty_at, next_stocks_at
+
+
 async def _background_poller_loop() -> None:
     stock_poller.poller_state = "running"
+    next_nifty_at = 0.0
+    next_stocks_at = 0.0
     while True:
         db = _open_db_session()
+        now = time.monotonic()
         try:
-            await poll_upstox_once(db)
-            await poll_stocks_once(db)
+            next_nifty_at, next_stocks_at = await _run_poller_tick(
+                db, now, next_nifty_at, next_stocks_at
+            )
         except asyncio.CancelledError:
             stock_poller.poller_state = "stopped"
             raise
@@ -423,9 +454,10 @@ async def _background_poller_loop() -> None:
                 max(stock_poller.backoff_seconds * 2, 2.0),
                 10.0,
             )
+            next_stocks_at = time.monotonic() + max(0.1, stock_poller.backoff_seconds)
         finally:
             _close_db_session(db)
-        wait_sec = max(0.1, min(poller.backoff_seconds, stock_poller.backoff_seconds))
+        wait_sec = max(0.1, min(next_nifty_at, next_stocks_at) - time.monotonic())
         await asyncio.sleep(wait_sec)
 
 
@@ -755,6 +787,7 @@ async def trades_page(
         try:
             token = await exchange_code_for_token(code)
             save_access_token(db, token)
+            _reset_relogin_state()
         except UpstoxError as exc:
             return RedirectResponse(url=f"/?auth_error={quote(exc.message)}")
         return RedirectResponse(url="/?auth=ok")
@@ -817,6 +850,7 @@ def api_save_analytics_token(
         raise HTTPException(status_code=400, detail="Analytics token cannot be empty.")
     try:
         masked = save_analytics_token(db, raw_token)
+        _reset_relogin_state()
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return {"saved": True, "masked": masked, "mode": "analytics"}
@@ -1483,6 +1517,7 @@ async def auth_callback(
     try:
         token = await exchange_code_for_token(code)
         save_access_token(db, token)
+        _reset_relogin_state()
     except UpstoxError as exc:
         resp = RedirectResponse(url=f"/stocks?auth_error={quote(exc.message)}")
         resp.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/")
@@ -1518,7 +1553,7 @@ async def upstox_fetch(
     except UpstoxError as exc:
         if exc.needs_relogin:
             if status.get("mode") == "analytics":
-                mark_analytics_token_invalid(db, True)
+                mark_analytics_token_invalid(db, True, token=status["token"])
             else:
                 clear_access_token(db)
             poller.needs_relogin = True
@@ -1831,24 +1866,30 @@ def _build_stock_options_response(
             roi_raw = metrics["roi_pct_raw"]
             profit_val = metrics["profit"]
 
-            if include_charges and margin is not None and margin > 0:
+            premium_amount = (
+                round(r.ltp * r.lot_size, 2)
+                if (r.ltp is not None and r.lot_size is not None and r.lot_size > 0)
+                else None
+            )
+            if include_charges and premium_amount is not None and premium_amount > 0:
                 exit_amt = (
                     (metrics["value_at_target"] * r.lot_size)
                     if (metrics["value_at_target"] is not None and r.lot_size)
                     else 0.0
                 )
                 est_charges_val = estimate_roundtrip_charges(
-                    margin,
+                    premium_amount,
                     exit_amt,
                     brokerage_per_order=settings.charges_brokerage_per_order,
                     rate_pct=settings.charges_rate_pct,
                 )
                 if est_charges_val is not None:
                     if norm_side == "BUY":
-                        total_cost_charges = round(margin + est_charges_val, 2)
+                        total_cost_charges = round(premium_amount + est_charges_val, 2)
                     if profit_val is not None:
                         net_profit_val = round(profit_val - est_charges_val, 2)
-                        net_roi_val = round(net_profit_val / margin * 100.0, 2)
+                        if margin is not None and margin > 0:
+                            net_roi_val = round(net_profit_val / margin * 100.0, 2)
 
             if is_price_suspect(r.option_type, r.strike, r.ltp, effective_spot):
                 price_quality = "SUSPECT"

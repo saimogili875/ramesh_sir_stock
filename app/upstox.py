@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import statistics
 import time
 from collections import deque
@@ -180,8 +181,24 @@ def clear_analytics_token(db: Session) -> None:
     db.commit()
 
 
-def mark_analytics_token_invalid(db: Session, invalid: bool = True) -> None:
-    _set_setting(db, ANALYTICS_TOKEN_INVALID_KEY, "1" if invalid else None)
+def _token_fingerprint(token: str) -> str:
+    """Return a short non-reversible SHA-256 fingerprint for a token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def mark_analytics_token_invalid(
+    db: Session, invalid: bool = True, token: Optional[str] = None
+) -> None:
+    if not invalid:
+        _set_setting(db, ANALYTICS_TOKEN_INVALID_KEY, None)
+        db.commit()
+        return
+    target = (token or "").strip()
+    if not target:
+        active = get_active_token(db)
+        target = (active.get("token") or "").strip() if active.get("mode") == "analytics" else ""
+    val = _token_fingerprint(target) if target else None
+    _set_setting(db, ANALYTICS_TOKEN_INVALID_KEY, val)
     db.commit()
 
 
@@ -199,7 +216,11 @@ def get_active_token(
         analytics_token = env_token or None
     analytics_masked = mask_last4(analytics_token)
     invalid_row = db.get(AppSetting, ANALYTICS_TOKEN_INVALID_KEY)
-    analytics_invalid = bool(analytics_token and invalid_row and invalid_row.value == "1")
+    analytics_invalid = bool(
+        analytics_token
+        and invalid_row
+        and invalid_row.value == _token_fingerprint(analytics_token)
+    )
 
     if analytics_token and not analytics_invalid:
         return {

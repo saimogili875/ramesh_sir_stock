@@ -297,8 +297,11 @@ def test_options_classification_filters_and_missing_data(client: TestClient):
 
 def test_nse_holiday_is_market_closed():
     ist = ZoneInfo("Asia/Kolkata")
-    # 2026-01-26 is Monday, Republic Day (NSE holiday) at 11:00 AM IST -> closed
-    assert is_market_open(datetime(2026, 1, 26, 11, 0, tzinfo=ist)) is False
+    # Official 2026 NSE F&O holidays -> closed at 11:00 AM IST
+    for m, d in ((1, 26), (5, 28), (6, 26), (9, 14), (11, 10), (11, 24)):
+        assert is_market_open(datetime(2026, m, d, 11, 0, tzinfo=ist)) is False
+    # 2026-11-09 is Monday, NOT an NSE F&O holiday (Diwali-Balipratipada is Nov 10)
+    assert is_market_open(datetime(2026, 11, 9, 11, 0, tzinfo=ist)) is True
 
 
 def test_stocks_screener_page_and_api(client: TestClient):

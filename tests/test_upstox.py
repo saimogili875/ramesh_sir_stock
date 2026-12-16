@@ -281,3 +281,57 @@ def test_poller_429_backoff_and_401_relogin(client: TestClient, monkeypatch):
 
     assert poller.needs_relogin is True
     assert client.get("/auth/status").json()["connected"] is False
+
+
+def test_relogin_flags_reset_on_oauth_and_analytics_save(client: TestClient, monkeypatch):
+    main_module.poller.needs_relogin = True
+    main_module.stock_poller.needs_relogin = True
+    main_module.stock_poller.poller_reason = "token expired"
+
+    async def fake_exchange(code: str):
+        return "fresh-daily-tok"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+    complete_upstox_oauth(client, code="ok")
+    assert main_module.poller.needs_relogin is False
+    assert main_module.stock_poller.needs_relogin is False
+    assert main_module.stock_poller.poller_reason is None
+
+    # Also verify saving a new analytics token resets both relogin flags
+    main_module.poller.needs_relogin = True
+    main_module.stock_poller.needs_relogin = True
+    resp = client.post("/api/settings/analytics-token", json={"token": "new-analytics-tok"})
+    assert resp.status_code == 200
+    assert main_module.poller.needs_relogin is False
+    assert main_module.stock_poller.needs_relogin is False
+
+
+def test_background_pollers_have_independent_backoff_timing(client: TestClient, monkeypatch):
+    calls = {"nifty": 0, "stocks": 0}
+
+    async def fake_nifty(db):
+        calls["nifty"] += 1
+
+    async def fake_stocks(db):
+        calls["stocks"] += 1
+
+    monkeypatch.setattr(main_module, "poll_upstox_once", fake_nifty)
+    monkeypatch.setattr(main_module, "poll_stocks_once", fake_stocks)
+
+    poller.backoff_seconds = 10.0
+    main_module.stock_poller.backoff_seconds = 1.0
+
+    db = main_module._open_db_session()
+    try:
+        n1, s1 = asyncio.run(main_module._run_poller_tick(db, 100.0, 0.0, 0.0))
+        assert calls == {"nifty": 1, "stocks": 1}
+        assert n1 == pytest.approx(110.0)
+        assert s1 == pytest.approx(101.0)
+
+        # At t=101.0: stocks runs again, nifty stays backed off until t=110.0
+        n2, s2 = asyncio.run(main_module._run_poller_tick(db, 101.0, n1, s1))
+        assert calls == {"nifty": 1, "stocks": 2}
+        assert n2 == pytest.approx(110.0)
+        assert s2 == pytest.approx(102.0)
+    finally:
+        main_module._close_db_session(db)

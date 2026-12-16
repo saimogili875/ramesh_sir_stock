@@ -323,3 +323,25 @@ def test_analytics_token_401_falls_back_and_surfaces_invalid(raw_client, monkeyp
     res = client.get("/api/stocks/options").json()
     assert res["analytics_invalid"] is True
     assert "Analytics token invalid" in (res.get("warning") or "")
+
+    # Replacing with a NEW analytics token must NOT inherit the old token's invalid mark
+    db2 = main_module._open_db_session()
+    try:
+        from app import upstox as upstox_mod
+        from app.upstox import clear_analytics_token
+
+        clear_analytics_token(db2)
+        mark_analytics_token_invalid(db2, True, token="bad-analytics-tok")
+        monkeypatch.setattr(
+            upstox_mod,
+            "settings",
+            type(upstox_mod.settings)(
+                **{**upstox_mod.settings.__dict__, "upstox_analytics_token": "brand-new-analytics-tok"}
+            ),
+        )
+        active_new = get_active_token(db2)
+        assert active_new["token"] == "brand-new-analytics-tok"
+        assert active_new["mode"] == "analytics"
+        assert active_new["analytics_invalid"] is False
+    finally:
+        main_module._close_db_session(db2)

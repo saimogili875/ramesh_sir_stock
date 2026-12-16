@@ -153,6 +153,45 @@ def test_sell_mode_on_demand_paging_and_scenarios(client: TestClient, monkeypatc
     assert all(r["no_data_reason"] == "margin pending" for r in none_resp["rows"])
 
 
+def test_sell_charges_use_premium_and_roi_uses_margin(client: TestClient, monkeypatch):
+    async def fake_exchange(code: str):
+        return "tok-sell-chg"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+    complete_upstox_oauth(client, code="abc")
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
+
+    client.post(
+        "/api/stocks/manual",
+        json={
+            "symbol": "RELIANCE",
+            "expiry": "2026-12-31",
+            "strike": 1500,
+            "option_type": "CE",
+            "ltp": 40.0,
+            "spot_price": 1300.0,
+            "lot_size": 500,
+            "instrument_key": "NSE_FO|111",
+        },
+    )
+
+    async def fake_margins(token: str, items: list[tuple[str, int]]):
+        return {"NSE_FO|111": 100000.0}
+
+    monkeypatch.setattr(main_module, "fetch_sell_margins", fake_margins)
+    res = client.get(
+        "/api/stocks/options",
+        params={"symbol": "RELIANCE", "side": "SELL", "sell_scenario": "flat", "include_charges": "true", "classification": "ALL"},
+    ).json()
+    row = res["rows"][0]
+    # Entry premium = 40 * 500 = 20000; exit at flat spot 1300 (OTM) = 0 -> charges = 20 + 20000*0.1% = 40.0 (NOT 120.0 from margin 100000!)
+    assert row["margin"] == 100000.0
+    assert row["est_charges"] == 40.0
+    assert row["profit_at_target"] == 20000.0
+    assert row["net_profit"] == 19960.0
+    assert row["net_roi_pct"] == pytest.approx(19.96, abs=0.01)
+
+
 def test_playwright_sell_mode_smoke(monkeypatch):
     from playwright.sync_api import sync_playwright
     from app.instruments import StockUniverse
