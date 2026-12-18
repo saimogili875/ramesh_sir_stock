@@ -345,3 +345,63 @@ def test_analytics_token_401_falls_back_and_surfaces_invalid(raw_client, monkeyp
         assert active_new["analytics_invalid"] is False
     finally:
         main_module._close_db_session(db2)
+
+
+def test_render_proxy_warning_and_analytics_401_flow(raw_client, monkeypatch, caplog):
+    import asyncio
+    from app import upstox as upstox_mod
+    from app.instruments import StockContract, StockUniverse, StockUniverseEntry
+    from app.upstox import UpstoxError
+
+    # 1) RENDER=true + TRUST_PROXY=false logs startup warning
+    monkeypatch.setenv("RENDER", "true")
+    monkeypatch.setattr(
+        main_module,
+        "settings",
+        type(main_module.settings)(**{**main_module.settings.__dict__, "trust_proxy": False}),
+    )
+    caplog.clear()
+    with TestClient(app):
+        pass
+    assert "TRUST_PROXY is false behind a proxy" in caplog.text
+
+    # 2) Analytics token returning 401 in poll_stocks_once surfaces "Analytics token invalid" on /stocks API
+    client, _ = raw_client
+    authenticate_client(client)
+    main_module.stock_poller.last_warning = None
+    main_module.stock_poller.universe = StockUniverse(
+        stocks={
+            "TCS": StockUniverseEntry(
+                symbol="TCS",
+                eq_instrument_key="NSE_EQ|INE467B01029",
+                lot_size=175,
+                contracts_by_expiry={"2026-12-31": [StockContract("TCS", "2026-12-31", 4000.0, "CE", "NSE_FO|1", 175)]},
+                strikes_by_expiry={"2026-12-31": [4000.0]},
+            )
+        },
+        expiries=["2026-12-31"],
+        nearest_expiry="2026-12-31",
+    )
+    main_module.stock_poller.visible_symbols = {"TCS"}
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
+    monkeypatch.setattr(
+        upstox_mod,
+        "settings",
+        type(upstox_mod.settings)(
+            **{**upstox_mod.settings.__dict__, "upstox_analytics_token": "analytics-401-tok"}
+        ),
+    )
+
+    async def fail_401(token: str, keys: list[str]):
+        raise UpstoxError("Unauthorized", status_code=401, needs_relogin=True)
+
+    monkeypatch.setattr(main_module, "fetch_ltp_batch", fail_401)
+    db = main_module._open_db_session()
+    try:
+        asyncio.run(main_module.poll_stocks_once(db))
+    finally:
+        main_module._close_db_session(db)
+
+    res = client.get("/api/stocks/options").json()
+    assert res["analytics_invalid"] is True
+    assert "Analytics token invalid" in (res.get("warning") or "")

@@ -473,6 +473,36 @@ def test_database_url_normalization_and_validation(caplog):
     assert classify_db_error(RuntimeError("could not connect to server: Network is unreachable")) == "network_unreachable"
 
 
+def test_nifty_lot_size_from_instruments_with_env_fallback(client: TestClient):
+    from app.instruments import parse_nse_instruments
+    from app.main import stock_poller
+
+    raw_items = [
+        {
+            "segment": "NSE_FO",
+            "instrument_type": "CE",
+            "underlying_type": "INDEX",
+            "underlying_symbol": "NIFTY",
+            "expiry": "2026-12-31",
+            "strike_price": 25800,
+            "lot_size": 75,
+            "instrument_key": "NSE_FO|NIFTY_CE",
+        }
+    ]
+    uni = parse_nse_instruments(raw_items, today_ist="2026-12-01")
+    assert uni.nifty_lot_size == 75
+    assert "NIFTY" not in uni.stocks
+
+    stock_poller.universe = uni
+    res = client.get("/api/options").json()
+    assert res["lot_size"] == 75
+
+    # Fallback to LOT_SIZE env when instrument data has no Nifty lot size
+    stock_poller.universe = parse_nse_instruments([], today_ist="2026-12-01")
+    fallback_res = client.get("/api/options").json()
+    assert fallback_res["lot_size"] == 65
+
+
 
 
 

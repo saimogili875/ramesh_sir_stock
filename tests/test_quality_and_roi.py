@@ -326,3 +326,30 @@ def test_data_incomplete_and_poller_exception_recording(client: TestClient, monk
     status = client.get("/api/status").json()
     assert status["last_error"] == "boom-network"
     assert status["poller_reason"] == "exception"
+
+
+def test_be_max_buy_filter_and_badge_tooltip(client: TestClient):
+    page = client.get("/stocks")
+    assert page.status_code == 200
+    assert 'id="stock-be-max"' in page.text
+    assert "BE Min % is for SELL" in page.text
+
+    js = client.get("/static/stocks.js").text
+    assert "badge.title = row.no_data_reason" in js
+
+    client.post(
+        "/api/stocks/manual",
+        json=[
+            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4200, "option_type": "CE", "ltp": 50.0, "spot_price": 4000.0, "lot_size": 175},
+            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4500, "option_type": "CE", "ltp": 30.0, "spot_price": 4000.0, "lot_size": 175},
+        ],
+    )
+    # 4200 CE: BE=4250, BE%=6.25% <= be_max(8.0) -> QUALIFIED
+    # 4500 CE: BE=4530, BE%=13.25% > be_max(8.0) -> PARTIAL
+    res = client.get(
+        "/api/stocks/options",
+        params={"symbol": "TCS", "side": "BUY", "be_max": 8.0, "default_move_pct": 20, "classification": "ALL"},
+    ).json()
+    by_strike = {r["strike"]: r["classification"] for r in res["rows"]}
+    assert by_strike[4200.0] == "QUALIFIED"
+    assert by_strike[4500.0] == "PARTIAL"

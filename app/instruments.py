@@ -48,6 +48,7 @@ class StockUniverse:
     stocks: dict[str, StockUniverseEntry] = field(default_factory=dict)
     expiries: list[str] = field(default_factory=list)
     nearest_expiry: Optional[str] = None
+    nifty_lot_size: Optional[int] = None
     loaded_at: Optional[str] = None
     warning: Optional[str] = None
 
@@ -86,6 +87,7 @@ def parse_nse_instruments(
 
     stocks: dict[str, StockUniverseEntry] = {}
     all_expiries: set[str] = set()
+    nifty_lot_size: Optional[int] = None
 
     for item in raw_items:
         if item.get("segment") != "NSE_FO":
@@ -94,16 +96,23 @@ def parse_nse_instruments(
         if opt_type not in ("CE", "PE"):
             continue
 
-        underlying_type = str(item.get("underlying_type") or "").strip().upper()
-        if underlying_type == "INDEX":
-            continue
-
         symbol = str(
             item.get("underlying_symbol")
             or item.get("asset_symbol")
             or item.get("name")
             or ""
         ).strip().upper()
+        if symbol == "NIFTY" and nifty_lot_size is None:
+            lot_raw_nifty = item.get("lot_size")
+            if lot_raw_nifty is not None:
+                parsed_lot = int(float(lot_raw_nifty))
+                if parsed_lot > 0:
+                    nifty_lot_size = parsed_lot
+
+        underlying_type = str(item.get("underlying_type") or "").strip().upper()
+        if underlying_type == "INDEX":
+            continue
+
         if not symbol or symbol in INDEX_SYMBOLS:
             continue
         if symbol not in eq_keys:
@@ -154,6 +163,7 @@ def parse_nse_instruments(
         stocks=stocks,
         expiries=sorted_expiries,
         nearest_expiry=nearest_expiry,
+        nifty_lot_size=nifty_lot_size,
         loaded_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
 

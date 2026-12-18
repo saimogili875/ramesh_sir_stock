@@ -41,7 +41,6 @@ from app.calc import (
     be_move_pct,
     beyond_be_target,
     break_even,
-    break_even_pct,
     classify_option,
     compute_option_metrics,
     estimate_charges,
@@ -495,6 +494,13 @@ async def lifespan(_: FastAPI):
             "SECURITY WARNING: HOST is 0.0.0.0 while ADMIN_PASSWORD_HASH is not set! "
             "Run scripts/make_password_hash.py and set ADMIN_PASSWORD_HASH in .env."
         )
+    behind_proxy = bool(os.getenv("RENDER")) or (
+        bool(os.getenv("PORT")) and settings.host not in ("127.0.0.1", "localhost")
+    )
+    if behind_proxy and not settings.trust_proxy:
+        logger.warning(
+            "TRUST_PROXY is false behind a proxy: session cookie won't be Secure and all clients share one IP for login rate limiting"
+        )
     init_db()
     poller.backoff_seconds = settings.poll_seconds
     stock_poller.backoff_seconds = settings.hot_poll_seconds
@@ -785,7 +791,7 @@ def dashboard_page(request: Request):
         "dashboard.html",
         {
             "active_page": "dashboard",
-            "default_lot_size": settings.lot_size,
+            "default_lot_size": stock_poller.universe.nifty_lot_size or settings.lot_size,
             "default_be_min": settings.be_min_pct,
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
@@ -915,6 +921,7 @@ def stocks_page(request: Request):
         {
             "active_page": "stocks",
             "default_be_min": settings.be_min_pct,
+            "default_be_max": settings.be_max_pct,
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
             "default_extra_move_pct": settings.extra_move_pct,
@@ -1025,7 +1032,7 @@ def _build_options_response(
     expiry: Optional[str] = None,
     target_nifty: Optional[float] = None,
     nifty_spot: Optional[float] = None,
-    lot_size: int = settings.lot_size,
+    lot_size: Optional[int] = None,
     be_min: float = settings.be_min_pct,
     roi_min: float = settings.roi_min_pct,
     classification: Optional[str] = None,
@@ -1039,6 +1046,11 @@ def _build_options_response(
     if norm_side not in ("BUY", "SELL"):
         raise HTTPException(status_code=400, detail="side must be 'BUY' or 'SELL'.")
     norm_scenario = _normalize_sell_scenario(sell_scenario)
+    effective_lot_size = (
+        lot_size
+        if (lot_size is not None and lot_size > 0)
+        else (stock_poller.universe.nifty_lot_size or settings.lot_size)
+    )
 
     expiries = list(
         db.execute(select(OptionRow.expiry).distinct().order_by(OptionRow.expiry)).scalars()
@@ -1081,7 +1093,7 @@ def _build_options_response(
             row_target = None
 
         raw_span = margins_map.get(r.instrument_key) if r.instrument_key else None
-        margin = margin_required(norm_side, r.ltp, lot_size=lot_size, span_margin=raw_span)
+        margin = margin_required(norm_side, r.ltp, lot_size=effective_lot_size, span_margin=raw_span)
         if norm_side == "BUY":
             margin_source = "premium" if margin is not None else "unavailable"
         else:
@@ -1093,7 +1105,7 @@ def _build_options_response(
             ltp=r.ltp,
             nifty_spot=effective_spot,
             target_nifty=row_target,
-            lot_size=lot_size,
+            lot_size=effective_lot_size,
             side=norm_side,
             span_margin=margin,
         )
@@ -1162,7 +1174,7 @@ def _build_options_response(
     return OptionsResponse(
         market_open=is_market_open(),
         market_label=market_status_label(),
-        lot_size=lot_size,
+        lot_size=effective_lot_size,
         be_min=be_min,
         roi_min=roi_min,
         side=norm_side,
@@ -1184,7 +1196,7 @@ async def _build_options_response_with_margins(
     expiry: Optional[str] = None,
     target_nifty: Optional[float] = None,
     nifty_spot: Optional[float] = None,
-    lot_size: int = settings.lot_size,
+    lot_size: Optional[int] = None,
     be_min: float = settings.be_min_pct,
     roi_min: float = settings.roi_min_pct,
     classification: Optional[str] = None,
@@ -1211,7 +1223,7 @@ async def _build_options_response_with_margins(
             sell_scenario=sell_scenario,
             default_move_pct=default_move_pct,
         )
-        items = [(r.instrument_key, lot_size) for r in preview.rows if r.instrument_key]
+        items = [(r.instrument_key, preview.lot_size) for r in preview.rows if r.instrument_key]
         status = get_token_status(db)
         span_margins, margin_reason = await _resolve_sell_margins_for_items(
             status["token"], status["needs_relogin"], items
@@ -1241,7 +1253,7 @@ async def get_options(
     expiry: Optional[str] = Query(default=None),
     target_nifty: Optional[float] = Query(default=None, gt=0),
     nifty_spot: Optional[float] = Query(default=None, gt=0),
-    lot_size: int = Query(default=settings.lot_size, gt=0),
+    lot_size: Optional[int] = Query(default=None, gt=0),
     be_min: float = Query(default=settings.be_min_pct, ge=0),
     roi_min: float = Query(default=settings.roi_min_pct),
     classification: Optional[str] = Query(default=None),
@@ -1604,7 +1616,7 @@ async def ws_options(
     expiry: Optional[str] = Query(default=None),
     target_nifty: Optional[float] = Query(default=None),
     nifty_spot: Optional[float] = Query(default=None),
-    lot_size: int = Query(default=settings.lot_size),
+    lot_size: Optional[int] = Query(default=None),
     be_min: float = Query(default=settings.be_min_pct),
     roi_min: float = Query(default=settings.roi_min_pct),
     classification: Optional[str] = Query(default=None),
@@ -1623,7 +1635,7 @@ async def ws_options(
     current_expiry = expiry
     current_target = target_nifty
     current_spot = nifty_spot
-    current_lot = lot_size if lot_size > 0 else settings.lot_size
+    current_lot = lot_size if (lot_size is not None and lot_size > 0) else None
     current_be_min = be_min
     current_roi_min = roi_min
     current_cls = classification
@@ -1721,6 +1733,7 @@ def _build_stock_options_response(
     target_mode: str = "fixed",
     extra_move_pct: float = settings.extra_move_pct,
     be_min: float = settings.be_min_pct,
+    be_max: Optional[float] = settings.be_max_pct,
     roi_min: float = settings.roi_min_pct,
     option_type: Optional[str] = None,
     max_strike: Optional[float] = None,
@@ -1930,7 +1943,7 @@ def _build_stock_options_response(
                     roi_min=roi_min,
                     side=norm_side,
                     margin=margin,
-                    be_max=settings.be_max_pct,
+                    be_max=be_max,
                 )
                 if cls == "NO DATA":
                     if norm_side == "SELL" and margin is None:
@@ -2054,7 +2067,7 @@ def _build_stock_options_response(
         market_open=market_open_now,
         market_label=market_status_label(),
         be_min=be_min,
-        be_max=settings.be_max_pct,
+        be_max=be_max,
         roi_min=roi_min,
         default_move_pct=default_move_pct,
         target_mode=norm_target_mode,
@@ -2118,6 +2131,7 @@ async def _build_stock_options_response_with_margins(
     target_mode: str = "fixed",
     extra_move_pct: float = settings.extra_move_pct,
     be_min: float = settings.be_min_pct,
+    be_max: Optional[float] = settings.be_max_pct,
     roi_min: float = settings.roi_min_pct,
     option_type: Optional[str] = None,
     max_strike: Optional[float] = None,
@@ -2158,6 +2172,7 @@ async def _build_stock_options_response_with_margins(
             target_mode=target_mode,
             extra_move_pct=extra_move_pct,
             be_min=be_min,
+            be_max=be_max,
             roi_min=roi_min,
             option_type=option_type,
             max_strike=max_strike,
@@ -2237,6 +2252,7 @@ async def _build_stock_options_response_with_margins(
         target_mode=target_mode,
         extra_move_pct=extra_move_pct,
         be_min=be_min,
+        be_max=be_max,
         roi_min=roi_min,
         option_type=option_type,
         max_strike=max_strike,
@@ -2269,6 +2285,7 @@ async def get_stock_options(
     target_mode: str = Query(default="fixed"),
     extra_move_pct: float = Query(default=settings.extra_move_pct, ge=0),
     be_min: float = Query(default=settings.be_min_pct, ge=0),
+    be_max: Optional[float] = Query(default=settings.be_max_pct),
     roi_min: float = Query(default=settings.roi_min_pct),
     option_type: Optional[str] = Query(default=None),
     max_strike: Optional[float] = Query(default=None, gt=0),
@@ -2297,6 +2314,7 @@ async def get_stock_options(
         target_mode=target_mode,
         extra_move_pct=extra_move_pct,
         be_min=be_min,
+        be_max=be_max,
         roi_min=roi_min,
         option_type=option_type,
         max_strike=max_strike,
@@ -2400,6 +2418,7 @@ async def ws_stocks(
     target_mode: str = Query(default="fixed"),
     extra_move_pct: float = Query(default=settings.extra_move_pct),
     be_min: float = Query(default=settings.be_min_pct),
+    be_max: Optional[float] = Query(default=settings.be_max_pct),
     roi_min: float = Query(default=settings.roi_min_pct),
     option_type: Optional[str] = Query(default=None),
     max_strike: Optional[float] = Query(default=None),
@@ -2439,6 +2458,7 @@ async def ws_stocks(
                 target_mode=target_mode,
                 extra_move_pct=extra_move_pct,
                 be_min=be_min,
+                be_max=be_max,
                 roi_min=roi_min,
                 option_type=option_type,
                 max_strike=max_strike,

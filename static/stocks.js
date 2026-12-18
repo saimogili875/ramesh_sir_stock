@@ -21,6 +21,8 @@
   const minOiInput = document.getElementById("stock-min-oi");
   const staleMinInput = document.getElementById("stock-stale-min");
   const beMinInput = document.getElementById("stock-be-min");
+  const beMaxInput = document.getElementById("stock-be-max");
+  const beMaxWrap = document.getElementById("stock-be-max-wrap");
   const roiMinInput = document.getElementById("stock-roi-min");
   const refreshSelect = document.getElementById("stock-refresh-select");
   const sortSelect = document.getElementById("stock-sort-select");
@@ -203,6 +205,9 @@
     if (staleMinInput && staleMinInput.value !== "") params.set("stale_minutes", staleMinInput.value);
     if (estChargesCheckbox && estChargesCheckbox.checked) params.set("include_charges", "true");
     if (beMinInput.value !== "") params.set("be_min", beMinInput.value);
+    if (selectedSide === "BUY" && beMaxInput && beMaxInput.value !== "") {
+      params.set("be_max", beMaxInput.value);
+    }
     if (roiMinInput.value !== "") params.set("roi_min", roiMinInput.value);
     params.set("option_type", selectedType);
     params.set("side", selectedSide);
@@ -461,10 +466,15 @@
     }
 
     if (row.no_data_reason) {
+      badge.title = row.no_data_reason;
+      cells[13].title = row.no_data_reason;
       const reasonEl = document.createElement("div");
       reasonEl.className = "muted small-text no-data-reason";
       reasonEl.textContent = row.no_data_reason;
       cells[13].appendChild(reasonEl);
+    } else {
+      badge.title = "";
+      cells[13].title = "";
     }
   }
 
@@ -551,6 +561,9 @@
     throttledBadge.classList.toggle("hidden", !data.throttled);
 
     const isSell = (data.side || selectedSide) === "SELL";
+    if (beMaxWrap) {
+      beMaxWrap.classList.toggle("hidden", isSell);
+    }
     if (thRoi) {
       thRoi.textContent = isSell ? "ROI % (on margin)" : "ROI % @ target";
       thRoi.title = isSell
@@ -820,6 +833,7 @@
     minOiInput,
     staleMinInput,
     beMinInput,
+    beMaxInput,
     roiMinInput,
   ].forEach((input) => {
     if (!input) return;

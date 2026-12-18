@@ -95,8 +95,14 @@
 
     <label class="field">
       <span>BE Min %</span>
-      <input id="stock-be-min" type="number" step="0.5" min="0" value="{{ default_be_min }}" />
-      <span class="hint-text">SELL: BE % ≥ min; BUY: uses BE_MAX_PCT if set</span>
+      <input id="stock-be-min" type="number" step="0.5" min="0" value="{{ default_be_min }}" title="Minimum Break-Even % for SELL" />
+      <span class="hint-text">BE Min % is for SELL; BUY uses BE Max % if set</span>
+    </label>
+
+    <label class="field" id="stock-be-max-wrap" title="Max Break-Even % for BUY (BE Min % is for SELL)">
+      <span>BE Max % (BUY)</span>
+      <input id="stock-be-max" type="number" step="0.5" value="{{ default_be_max if default_be_max is not none else '' }}" placeholder="Optional" title="Max Break-Even % for BUY (BE Min % is for SELL)" />
+      <span class="hint-text">BE Min % applies to SELL</span>
     </label>
 
     <label class="field">

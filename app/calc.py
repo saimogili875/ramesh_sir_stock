@@ -221,14 +221,6 @@ def be_move_pct(
     return (spot - be) / spot * 100.0
 
 
-def break_even_pct(
-    be: Optional[float], spot: Optional[float], option_type: str = "CE"
-) -> Optional[float]:
-    """Return signed percentage distance from spot to break-even (CE or PE); None if missing."""
-    raw = be_move_pct(option_type, be, spot)
-    return round(raw, 2) if raw is not None else None
-
-
 def is_price_suspect(
     option_type: str,
     strike: float,

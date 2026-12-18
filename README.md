@@ -93,6 +93,9 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
 When setting environment variables in the Render dashboard:
 - Paste **only the value** — do **not** include the variable name (e.g. no `ADMIN_PASSWORD_HASH=` or `DATABASE_URL=`) and do **not** wrap the value in quotes.
 - For `ADMIN_PASSWORD_HASH`, run `python3 scripts/make_hash.py` and paste the 60-character `$2b$12$...` line from stdout.
+- Set `TRUST_PROXY=true` so HTTPS redirects (`X-Forwarded-Proto`) and client IPs (`X-Forwarded-For`) work behind Render's proxy.
+- Use the single-worker start command from `Procfile` (or `render.yaml`):
+  `gunicorn -k uvicorn.workers.UvicornWorker -w 1 app.main:app --bind 0.0.0.0:$PORT`
 
 ## Classification Rules & Columns
 

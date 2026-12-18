@@ -6,7 +6,6 @@ from app.calc import (
     DEFAULT_LOT_SIZE,
     be_move_pct,
     break_even,
-    break_even_pct,
     buyer_cost,
     classify_option,
     compute_option_metrics,
@@ -122,12 +121,14 @@ def test_payoff_curve_buy_ce_and_sell_pe():
     assert pts_sell[25600.0] == pytest.approx((68.30 - 200) * 65, abs=0.01)
 
 
-def test_break_even_pct():
-    # abs(25927 - 25800) / 25800 * 100 = 0.4922... -> 0.49
-    assert break_even_pct(25927.0, 25800.0) == 0.49
-    assert break_even_pct(None, 25800.0) is None
-    assert break_even_pct(25927.0, None) is None
-    assert break_even_pct(25927.0, 0.0) is None
+def test_be_move_pct_edge_cases():
+    # CE: (25927 - 25800) / 25800 * 100 = 0.4922...
+    assert be_move_pct("CE", 25927.0, 25800.0) == pytest.approx(0.492248, abs=1e-4)
+    # PE: (25800 - 25731.70) / 25800 * 100 = 0.2647...
+    assert be_move_pct("PE", 25731.70, 25800.0) == pytest.approx(0.264728, abs=1e-4)
+    assert be_move_pct("CE", None, 25800.0) is None
+    assert be_move_pct("CE", 25927.0, None) is None
+    assert be_move_pct("CE", 25927.0, 0.0) is None
 
 
 def test_classify_option_all_classes_and_boundaries():
