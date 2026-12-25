@@ -125,14 +125,14 @@ def test_sell_mode_on_demand_paging_and_scenarios(client: TestClient, monkeypatc
 
     monkeypatch.setattr(main_module, "fetch_sell_margins", fake_fetch_sell_margins)
 
-    # Request page_size=2 -> margin fetched ONLY for those 2 rows, never all 4
+    # Request page_size=2 -> all 4 BE-qualified candidates have margin fetched before paging to 2 rows
     resp = client.get(
         "/api/stocks/options",
         params={"side": "SELL", "sell_scenario": "flat", "classification": "ALL", "page": 1, "page_size": 2},
     ).json()
     assert len(resp["rows"]) == 2
     assert len(fetched_batches) == 1
-    assert len(fetched_batches[0]) == 2
+    assert len(fetched_batches[0]) == 4
     assert resp["sell_scenario"] == "flat"
     assert resp["rows"][0]["margin"] == 150000.0
     assert resp["rows"][0]["margin_source"] == "upstox"
@@ -151,6 +151,95 @@ def test_sell_mode_on_demand_paging_and_scenarios(client: TestClient, monkeypatc
     ).json()
     assert all(r["classification"] == "NO DATA" for r in none_resp["rows"])
     assert all(r["no_data_reason"] == "margin pending" for r in none_resp["rows"])
+
+
+def test_sell_mode_over_50_candidates_ce_and_pe_batches_and_unavailable_reasons(client: TestClient, monkeypatch):
+    # Seed 30 CE + 30 PE with BE % >= 10 (11%), plus 10 rows with BE % < 10 (2%)
+    rows_payload = []
+    for i in range(30):
+        rows_payload.append({
+            "symbol": f"STKCE{i:02d}",
+            "expiry": "2026-12-31",
+            "strike": 1090,
+            "option_type": "CE",
+            "ltp": 20.0,
+            "spot_price": 1000.0,
+            "lot_size": 500,
+            "instrument_key": f"NSE_FO|CE_{i:02d}",
+        })
+        rows_payload.append({
+            "symbol": f"STKPE{i:02d}",
+            "expiry": "2026-12-31",
+            "strike": 910,
+            "option_type": "PE",
+            "ltp": 20.0,
+            "spot_price": 1000.0,
+            "lot_size": 500,
+            "instrument_key": f"NSE_FO|PE_{i:02d}",
+        })
+    for i in range(10):
+        rows_payload.append({
+            "symbol": f"LOWBE{i:02d}",
+            "expiry": "2026-12-31",
+            "strike": 1000,
+            "option_type": "CE",
+            "ltp": 20.0,
+            "spot_price": 1000.0,
+            "lot_size": 500,
+            "instrument_key": f"NSE_FO|LOW_{i:02d}",
+        })
+    client.post("/api/stocks/manual", json=rows_payload)
+
+    # 1) Upstox not connected during open market -> margin_reason="Upstox not connected", never guessed
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
+    no_tok = client.get(
+        "/api/stocks/options",
+        params={"side": "SELL", "be_min": 10, "roi_min": 6, "classification": "QUALIFIED"},
+    ).json()
+    assert no_tok["total_rows"] == 0
+    assert no_tok["margin_reason"] == "Upstox not connected"
+
+    # 2) Market closed -> margin_reason="Market closed", never guessed
+    monkeypatch.setattr(main_module, "is_market_open", lambda: False)
+    closed_res = client.get(
+        "/api/stocks/options",
+        params={"side": "SELL", "be_min": 10, "roi_min": 6, "classification": "QUALIFIED"},
+    ).json()
+    assert closed_res["total_rows"] == 0
+    assert closed_res["margin_reason"] == "Market closed"
+
+    # 3) Connected + Market open -> fetches all 60 BE-qualified candidates in batches of 20 (20+20+20)
+    async def fake_exchange(code: str):
+        return "tok-60"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+    complete_upstox_oauth(client, code="abc")
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
+
+    batch_sizes: list[int] = []
+    requested_keys: list[str] = []
+
+    async def fake_margins(token: str, items: list[tuple[str, int]]):
+        assert len(items) <= 20
+        batch_sizes.append(len(items))
+        for k, _ in items:
+            requested_keys.append(k)
+        return {k: 150000.0 for k, _ in items}
+
+    monkeypatch.setattr(main_module, "fetch_sell_margins", fake_margins)
+    res = client.get(
+        "/api/stocks/options",
+        params={"side": "SELL", "be_min": 10, "roi_min": 6, "sell_scenario": "flat", "classification": "QUALIFIED", "page": 1, "page_size": 25},
+    ).json()
+    assert batch_sizes == [20, 20, 20]
+    assert len(requested_keys) == 60
+    assert not any(k.startswith("NSE_FO|LOW_") for k in requested_keys)
+    assert res["margin_fetching"] is False
+    assert res["margin_fetched"] == 60
+    assert res["margin_total"] == 60
+    assert res["total_rows"] == 60
+    assert len(res["rows"]) == 25
+    assert all(r["classification"] == "QUALIFIED" and r["margin"] == 150000.0 for r in res["rows"])
 
 
 def test_sell_charges_use_premium_and_roi_uses_margin(client: TestClient, monkeypatch):

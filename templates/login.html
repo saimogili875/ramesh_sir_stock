@@ -1,25 +1,51 @@
 {% extends "base.html" %}
 {% set active_page = 'login' %}
-{% block title %}Admin Login — Nifty Options Dashboard{% endblock %}
+{% block title %}Admin Login — AI STOCK{% endblock %}
 
 {% block content %}
-<section class="panel" style="max-width:420px;margin:2.5rem auto;">
-  <div class="panel-header">
-    <h2>Admin Login</h2>
+<div class="login-scene" aria-hidden="true">
+  <div class="login-stars"></div>
+  <div class="login-atmosphere"></div>
+  <div class="login-horizon"></div>
+</div>
+
+<section class="login-stage">
+  <div class="login-logo">
+    <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true">
+      <rect width="44" height="44" rx="12" fill="#1d4ed8" />
+      <polyline points="10,29 18,21 24,25 33,13" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+      <circle cx="33" cy="13" r="3.5" fill="#4ade80" />
+    </svg>
+    <span class="login-logo-text">STOCK</span>
   </div>
+  <h1 class="login-heading">Welcome, <em>Ramesh.</em></h1>
+  <p class="login-subline">Read the market with clarity.</p>
+
   {% if error %}
-  <div class="alert alert-error" style="margin-bottom:0.9rem;">{{ error }}</div>
+  <div class="alert alert-error login-error" role="alert">{{ error }}</div>
   {% endif %}
-  <form method="post" action="/login" style="display:flex;flex-direction:column;gap:0.85rem;">
-    <label class="field">
-      <span>Username</span>
-      <input name="username" type="text" autocomplete="username" required autofocus />
-    </label>
-    <label class="field">
-      <span>Password</span>
-      <input name="password" type="password" autocomplete="current-password" required />
-    </label>
-    <button class="btn btn-primary" type="submit">Sign In</button>
+
+  <form method="post" action="/login" class="login-form">
+    <div class="login-fields">
+      <input
+        name="username"
+        type="text"
+        placeholder="Username"
+        aria-label="Username"
+        autocomplete="username"
+        required
+        autofocus
+      />
+      <input
+        name="password"
+        type="password"
+        placeholder="Password"
+        aria-label="Password"
+        autocomplete="current-password"
+        required
+      />
+    </div>
+    <button class="login-submit" type="submit">Sign in</button>
   </form>
 </section>
 {% endblock %}

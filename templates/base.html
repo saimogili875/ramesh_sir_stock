@@ -5,14 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="csrf-token" content="{{ csrf_token(request) }}" />
   <title>{% block title %}Nifty Options Dashboard{% endblock %}</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="stylesheet" href="/static/style.css?v={{ asset_v('style.css') }}" />
   {% block head_extra %}{% endblock %}
 </head>
-<body>
+<body class="{% if active_page == 'login' %}login-body{% elif active_page == 'stocks' %}stocks-body{% endif %}">
+  {% if active_page != 'login' %}
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <span class="brand-title">{% block brand_title %}Nifty Options{% endblock %}</span>
+        <a href="/stocks" class="brand-link">
+          <svg class="brand-logo" width="28" height="28" viewBox="0 0 44 44" aria-hidden="true">
+            <rect width="44" height="44" rx="12" fill="#1d4ed8" />
+            <polyline points="10,29 18,21 24,25 33,13" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="33" cy="13" r="3.5" fill="#4ade80" />
+          </svg>
+          <span class="brand-wordmark">STOCK</span>
+        </a>
         <span
           id="market-badge"
           class="badge {{ 'badge-open' if market_open else 'badge-closed' }}"
@@ -20,18 +29,17 @@
           {{ market_label }}
         </span>
       </div>
-      {% if active_page != 'login' %}
       <nav class="nav-links">
         <a href="/stocks" class="nav-link {{ 'active' if active_page == 'stocks' else '' }}">Stocks</a>
         <a href="/agent" class="nav-link {{ 'active' if active_page == 'agent' else '' }}">Agent</a>
         <a href="/settings" class="nav-link {{ 'active' if active_page == 'settings' else '' }}">Settings</a>
         <a href="/logout" class="nav-link">Logout</a>
       </nav>
-      {% endif %}
     </div>
   </header>
+  {% endif %}
 
-  <main class="container">
+  <main class="{{ 'login-main' if active_page == 'login' else 'container' }}">
     <div id="alert-banner" class="alert hidden" role="alert"></div>
     {% block content %}{% endblock %}
   </main>

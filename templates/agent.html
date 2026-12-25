@@ -1,13 +1,13 @@
 {% extends "base.html" %}
-{% block title %}Agent — Nifty Options Dashboard{% endblock %}
+{% block title %}Agent — AI STOCK{% endblock %}
 
 {% block content %}
-<section class="panel" style="max-width:640px;margin:2rem auto;text-align:center;">
-  <div class="panel-header" style="justify-content:center;">
+<section class="panel" style="max-width:640px;margin:32px auto;padding:32px 24px;text-align:center;">
+  <div class="panel-header" style="justify-content:center;gap:12px;">
     <h2>Trading Agent</h2>
+    <span class="badge badge-closed">Coming soon</span>
   </div>
-  <p style="font-size:1.1rem;margin:0.5rem 0;">Coming soon</p>
-  <p class="muted small-text">
+  <p class="muted small-text" style="margin:12px 0 0;">
     Trading execution is currently {{ 'enabled' if trading_enabled else 'disabled (TRADING_ENABLED=false)' }}.
     Paper mode, order confirmation, per-order/per-day limits, kill switch, and audit logging will be added in a future phase.
   </p>

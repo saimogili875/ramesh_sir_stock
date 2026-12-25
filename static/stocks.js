@@ -290,12 +290,40 @@
     return "dot-grey";
   }
 
-  function setCellText(td, text, cls) {
+  function setCellText(td, text, cls, allowFlash = false) {
     if (td.className !== cls) td.className = cls;
-    if (td.textContent !== text) td.textContent = text;
+    if (td.textContent !== text) {
+      const hadPrev = td.dataset.hasVal === "1";
+      td.textContent = text;
+      td.dataset.hasVal = "1";
+      if (allowFlash && hadPrev) {
+        flashCell(td);
+      }
+    }
+  }
+
+  function flashCell(td) {
+    td.classList.remove("cell-flash");
+    void td.offsetWidth;
+    td.classList.add("cell-flash");
+  }
+
+  function setCompositeCell(td, key, renderFn, allowFlash = false) {
+    const prevKey = td.dataset.valKey;
+    const hadPrev = prevKey !== undefined;
+    if (prevKey !== key) {
+      td.dataset.valKey = key;
+      renderFn();
+      if (allowFlash && hadPrev) {
+        flashCell(td);
+      }
+    }
   }
 
   function updateRowElement(tr, row) {
+    const isNewRow = tr.dataset.rendered !== "1";
+    const allowFlash = !isNewRow;
+    tr.dataset.rendered = "1";
     const { rowClass, badgeClass } = classificationMeta(row.classification);
     if (tr.className !== rowClass) tr.className = rowClass;
 
@@ -324,24 +352,24 @@
     if (strong.textContent !== row.symbol) strong.textContent = row.symbol;
 
     // 1: Expiry
-    setCellText(cells[1], row.expiry, "");
+    setCellText(cells[1], row.expiry, "", false);
     // 2: Spot
-    setCellText(cells[2], fmtNum(row.spot_price, 2), "num");
+    setCellText(cells[2], fmtNum(row.spot_price, 2), "num", allowFlash);
     // 3: Strike
-    setCellText(cells[3], fmtInt(row.strike), "num");
+    setCellText(cells[3], fmtInt(row.strike), "num", false);
     // 4: CE/PE
-    setCellText(cells[4], row.option_type, "");
+    setCellText(cells[4], row.option_type, "", false);
     // 5: LTP
-    setCellText(cells[5], fmtNum(row.ltp, 2), "num");
+    setCellText(cells[5], fmtNum(row.ltp, 2), "num", allowFlash);
     // 6: BE
-    setCellText(cells[6], fmtNum(row.break_even, 2), "num");
+    setCellText(cells[6], fmtNum(row.break_even, 2), "num", allowFlash);
     // 7: Signed BE % + tooltip
     let beText = "—";
     if (row.be_pct !== null && row.be_pct !== undefined) {
       const sign = row.be_pct > 0 ? "+" : "";
       beText = `${sign}${fmtNum(row.be_pct, 2)}%`;
     }
-    setCellText(cells[7], beText, "num");
+    setCellText(cells[7], beText, "num", allowFlash);
     cells[7].title = "Move needed to break even. Negative = already in the money.";
 
     // 8: ROI % + exact 2-decimal target subtitle + Unrealistic target / Thin edge tags (XSS-safe)
@@ -351,32 +379,40 @@
         : row.roi_pct >= 0
         ? "num pos"
         : "num neg";
-    cells[8].className = roiClass;
-    cells[8].textContent = "";
-    const roiMain = document.createElement("div");
-    roiMain.textContent =
-      row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 2) + "%" : "—";
-    cells[8].appendChild(roiMain);
-    if (row.target_used !== null && row.target_used !== undefined) {
-      const tSub = document.createElement("div");
-      tSub.className = "muted small-text";
-      tSub.textContent = `target ${fmtNum(row.target_used, 2)}`;
-      cells[8].appendChild(tSub);
-    }
-    if (row.roi_warn) {
-      const warnTag = document.createElement("span");
-      warnTag.className = "badge badge-partial";
-      warnTag.textContent = "Unrealistic target";
-      cells[8].appendChild(warnTag);
-    }
-    if (row.thin_edge) {
-      const thinTag = document.createElement("span");
-      thinTag.className = "badge badge-partial";
-      thinTag.style.marginLeft = row.roi_warn ? "0.25rem" : "0";
-      thinTag.textContent = "Thin edge";
-      thinTag.title = "ROI here comes almost entirely from the assumed move";
-      cells[8].appendChild(thinTag);
-    }
+    if (cells[8].className !== roiClass) cells[8].className = roiClass;
+    const roiKey = `${row.roi_pct}|${row.target_used}|${row.roi_warn}|${row.thin_edge}`;
+    setCompositeCell(
+      cells[8],
+      roiKey,
+      () => {
+        cells[8].textContent = "";
+        const roiMain = document.createElement("div");
+        roiMain.textContent =
+          row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 2) + "%" : "—";
+        cells[8].appendChild(roiMain);
+        if (row.target_used !== null && row.target_used !== undefined) {
+          const tSub = document.createElement("div");
+          tSub.className = "muted small-text";
+          tSub.textContent = `target ${fmtNum(row.target_used, 2)}`;
+          cells[8].appendChild(tSub);
+        }
+        if (row.roi_warn) {
+          const warnTag = document.createElement("span");
+          warnTag.className = "badge badge-partial";
+          warnTag.textContent = "Unrealistic target";
+          cells[8].appendChild(warnTag);
+        }
+        if (row.thin_edge) {
+          const thinTag = document.createElement("span");
+          thinTag.className = "badge badge-partial";
+          thinTag.style.marginLeft = row.roi_warn ? "0.25rem" : "0";
+          thinTag.textContent = "Thin edge";
+          thinTag.title = "ROI here comes almost entirely from the assumed move";
+          cells[8].appendChild(thinTag);
+        }
+      },
+      allowFlash
+    );
 
     // 9: Profit @ target (Rs)
     const profClass =
@@ -389,7 +425,7 @@
       row.profit_at_target !== null && row.profit_at_target !== undefined
         ? (row.profit_at_target >= 0 ? "₹" : "-₹") + fmtNum(Math.abs(row.profit_at_target), 2)
         : "—";
-    setCellText(cells[9], profText, profClass);
+    setCellText(cells[9], profText, profClass, allowFlash);
 
     // 10: Net ROI % (after entry + exit charges)
     const netRoiClass =
@@ -400,7 +436,7 @@
         : "num neg";
     const netRoiText =
       row.net_roi_pct !== null && row.net_roi_pct !== undefined ? fmtNum(row.net_roi_pct, 2) + "%" : "—";
-    setCellText(cells[10], netRoiText, netRoiClass);
+    setCellText(cells[10], netRoiText, netRoiClass, allowFlash);
 
     // 11: Net Profit (Rs) (after entry + exit charges)
     const netProfClass =
@@ -413,7 +449,7 @@
       row.net_profit !== null && row.net_profit !== undefined
         ? (row.net_profit >= 0 ? "₹" : "-₹") + fmtNum(Math.abs(row.net_profit), 2)
         : "—";
-    setCellText(cells[11], netProfText, netProfClass);
+    setCellText(cells[11], netProfText, netProfClass, allowFlash);
 
     // 12: Cost / Margin (always LTP * lot for BUY without charges added; blocked margin for SELL)
     let marginText = "—";
@@ -425,20 +461,28 @@
           ? "Fetching margin..."
           : `Needs Upstox margin (${row.no_data_reason || "unavailable"})`;
     }
-    cells[12].className = "num";
-    cells[12].textContent = "";
-    const marginMain = document.createElement("div");
-    marginMain.textContent = marginText;
-    cells[12].appendChild(marginMain);
-    if (row.lot_size !== null && row.lot_size !== undefined) {
-      const lotSub = document.createElement("div");
-      lotSub.className = "muted small-text";
-      lotSub.textContent =
-        row.est_charges !== null && row.est_charges !== undefined
-          ? `lot ${fmtInt(row.lot_size)} (+₹${fmtNum(row.est_charges, 2)} est.)`
-          : `lot ${fmtInt(row.lot_size)}`;
-      cells[12].appendChild(lotSub);
-    }
+    if (cells[12].className !== "num") cells[12].className = "num";
+    const marginKey = `${marginText}|${row.lot_size}|${row.est_charges}`;
+    setCompositeCell(
+      cells[12],
+      marginKey,
+      () => {
+        cells[12].textContent = "";
+        const marginMain = document.createElement("div");
+        marginMain.textContent = marginText;
+        cells[12].appendChild(marginMain);
+        if (row.lot_size !== null && row.lot_size !== undefined) {
+          const lotSub = document.createElement("div");
+          lotSub.className = "muted small-text";
+          lotSub.textContent =
+            row.est_charges !== null && row.est_charges !== undefined
+              ? `lot ${fmtInt(row.lot_size)} (+₹${fmtNum(row.est_charges, 2)} est.)`
+              : `lot ${fmtInt(row.lot_size)}`;
+          cells[12].appendChild(lotSub);
+        }
+      },
+      allowFlash
+    );
     const marginTip =
       selectedSide === "BUY"
         ? `Maximum loss for a buyer (source: ${row.margin_source || "premium"})`
@@ -446,48 +490,155 @@
     if (cells[12].title !== marginTip) cells[12].title = marginTip;
 
     // 13: Class + optional Check price badge + no_data_reason (XSS-safe)
-    cells[13].className = "";
-    cells[13].textContent = "";
-    const badge = document.createElement("span");
-    badge.className = `badge ${badgeClass}`;
-    badge.textContent = row.classification;
-    cells[13].appendChild(badge);
+    if (cells[13].className !== "") cells[13].className = "";
+    const clsKey = `${row.classification}|${row.price_quality}|${row.no_data_reason || ""}`;
+    setCompositeCell(
+      cells[13],
+      clsKey,
+      () => {
+        cells[13].textContent = "";
+        const badge = document.createElement("span");
+        badge.className = `badge ${badgeClass}`;
+        badge.textContent = row.classification;
+        cells[13].appendChild(badge);
 
-    if (row.price_quality === "SUSPECT") {
-      const suspectBadge = document.createElement("span");
-      suspectBadge.className = "badge badge-partial";
-      suspectBadge.style.marginLeft = "0.35rem";
-      suspectBadge.textContent = "Check price";
-      cells[13].appendChild(suspectBadge);
+        if (row.price_quality === "SUSPECT") {
+          const suspectBadge = document.createElement("span");
+          suspectBadge.className = "badge badge-partial";
+          suspectBadge.style.marginLeft = "0.35rem";
+          suspectBadge.textContent = "Check price";
+          cells[13].appendChild(suspectBadge);
+        }
+
+        if (row.no_data_reason) {
+          badge.title = row.no_data_reason;
+          cells[13].title = row.no_data_reason;
+          const reasonEl = document.createElement("div");
+          reasonEl.className = "muted small-text no-data-reason";
+          reasonEl.textContent = row.no_data_reason;
+          cells[13].appendChild(reasonEl);
+        } else {
+          badge.title = "";
+          cells[13].title = "";
+        }
+      },
+      allowFlash
+    );
+  }
+
+  function emptyStateDetail(data) {
+    if (data.instruments_loading) {
+      return {
+        title: "Loading instruments...",
+        nextStep: "Downloading the NSE F&O contract list. This usually finishes in a few seconds.",
+      };
+    }
+    if (data.margin_fetching && data.margin_total > 0) {
+      return {
+        title: `Fetching margin ${data.margin_fetched || 0} of ${data.margin_total}...`,
+        nextStep: "Waiting for Upstox margin quotes before classifying SELL contracts.",
+      };
+    }
+    if ((data.side || selectedSide) === "SELL" && data.margin_reason) {
+      const nextStep =
+        data.margin_reason === "Market closed"
+          ? "Switch Side to BUY to view saved contracts, or check back during market hours (09:15–15:30 IST)."
+          : "Open Settings to connect an Upstox token, or switch Side to BUY.";
+      return {
+        title: `${data.margin_reason} — SELL margin unavailable (${data.total_matching || 0} matching rows)`,
+        nextStep,
+      };
+    }
+    if (data.total_matching > 0) {
+      return {
+        title: `No match (${data.total_matching} contracts hidden by filters)`,
+        nextStep: "Lower BE Min % or ROI Min %, or switch CE / PE to All and click Shortlist.",
+      };
+    }
+    if (!data.upstox_connected || data.needs_relogin) {
+      return {
+        title: "Upstox not connected",
+        nextStep: "Open Settings to save an Analytics Token or log in with Upstox OAuth.",
+      };
+    }
+    if (!data.market_open) {
+      return {
+        title: "Market closed",
+        nextStep: "No saved contracts found. Live updates resume at 09:15 IST on the next trading day.",
+      };
+    }
+    return {
+      title: "No match",
+      nextStep: "Adjust your filters and click Shortlist to search again.",
+    };
+  }
+
+  function renderKpis(data) {
+    const qEl = document.getElementById("stock-kpi-qualified");
+    const qSub = document.getElementById("stock-kpi-qualified-sub");
+    const roiEl = document.getElementById("stock-kpi-best-roi");
+    const roiSub = document.getElementById("stock-kpi-best-roi-sub");
+    const profEl = document.getElementById("stock-kpi-best-profit");
+    const profSub = document.getElementById("stock-kpi-best-profit-sub");
+    if (!qEl || !roiEl || !profEl) return;
+
+    const counts = data.counts || {};
+    const qualifiedCount = counts.QUALIFIED || 0;
+    const totalMatching = data.total_matching ?? (data.rows || []).length;
+    qEl.textContent = String(qualifiedCount);
+    if (qSub) qSub.textContent = `of ${totalMatching} contracts`;
+
+    const rows = data.rows || [];
+    let bestRoiRow = null;
+    let bestProfitRow = null;
+    let bestProfitVal = -Infinity;
+    for (const r of rows) {
+      if (r.roi_pct !== null && r.roi_pct !== undefined) {
+        if (!bestRoiRow || r.roi_pct > bestRoiRow.roi_pct) bestRoiRow = r;
+      }
+      const pVal = r.net_profit !== null && r.net_profit !== undefined ? r.net_profit : r.profit_at_target;
+      if (pVal !== null && pVal !== undefined && pVal > bestProfitVal) {
+        bestProfitVal = pVal;
+        bestProfitRow = r;
+      }
     }
 
-    if (row.no_data_reason) {
-      badge.title = row.no_data_reason;
-      cells[13].title = row.no_data_reason;
-      const reasonEl = document.createElement("div");
-      reasonEl.className = "muted small-text no-data-reason";
-      reasonEl.textContent = row.no_data_reason;
-      cells[13].appendChild(reasonEl);
+    if (bestRoiRow) {
+      roiEl.textContent = `${fmtNum(bestRoiRow.roi_pct, 2)}%`;
+      roiEl.className = `kpi-value ${bestRoiRow.roi_pct >= 0 ? "kpi-pos" : "kpi-neg"}`;
+      if (roiSub) roiSub.textContent = `${bestRoiRow.symbol} ${fmtInt(bestRoiRow.strike)} ${bestRoiRow.option_type}`;
     } else {
-      badge.title = "";
-      cells[13].title = "";
+      roiEl.textContent = "—";
+      roiEl.className = "kpi-value";
+      if (roiSub) roiSub.textContent = "No data";
+    }
+
+    if (bestProfitRow) {
+      const sign = bestProfitVal < 0 ? "-" : "";
+      profEl.textContent = `${sign}₹${fmtNum(Math.abs(bestProfitVal), 2)}`;
+      profEl.className = `kpi-value ${bestProfitVal >= 0 ? "kpi-pos" : "kpi-neg"}`;
+      if (profSub) profSub.textContent = `${bestProfitRow.symbol} ${fmtInt(bestProfitRow.strike)} ${bestProfitRow.option_type}`;
+    } else {
+      profEl.textContent = "—";
+      profEl.className = "kpi-value";
+      if (profSub) profSub.textContent = "No data";
     }
   }
 
-  function emptyStateMessage(data) {
-    if (data.instruments_loading) {
-      return "Loading instruments...";
+  function renderSkeleton() {
+    if (!tbody || tbody.querySelector("tr[data-key]")) return;
+    tbody.innerHTML = "";
+    for (let i = 0; i < 5; i += 1) {
+      const tr = document.createElement("tr");
+      tr.className = "skeleton-row";
+      const td = document.createElement("td");
+      td.colSpan = 14;
+      const bar = document.createElement("span");
+      bar.className = "skeleton-bar";
+      td.appendChild(bar);
+      tr.appendChild(td);
+      tbody.appendChild(tr);
     }
-    if (data.total_matching > 0) {
-      return `No contracts match your filters (${data.total_matching} hidden by filters)`;
-    }
-    if (!data.upstox_connected || data.needs_relogin) {
-      return "Upstox not connected, click Re-login (or use + Manual / CSV fallback)";
-    }
-    if (!data.market_open) {
-      return "Market closed, showing last saved data";
-    }
-    return "No contracts match your filters (0 hidden by filters)";
   }
 
   function renderTable(data) {
@@ -498,7 +649,18 @@
       const td = document.createElement("td");
       td.colSpan = 14;
       td.className = "empty-cell";
-      td.textContent = emptyStateMessage(data);
+      const detail = emptyStateDetail(data);
+      const wrap = document.createElement("div");
+      wrap.className = "empty-state";
+      const titleEl = document.createElement("div");
+      titleEl.className = "empty-state-title";
+      titleEl.textContent = detail.title;
+      const nextEl = document.createElement("div");
+      nextEl.className = "empty-state-next";
+      nextEl.textContent = detail.nextStep;
+      wrap.appendChild(titleEl);
+      wrap.appendChild(nextEl);
+      td.appendChild(wrap);
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
@@ -592,7 +754,13 @@
 
     const shownTotal = data.total_rows ?? (data.rows || []).length;
     const totalMatching = data.total_matching ?? shownTotal;
-    shortlistLine.textContent = `${shownTotal} contracts shortlisted from ${totalMatching}`;
+    if (data.margin_fetching && data.margin_total > 0) {
+      shortlistLine.textContent = `Fetching margin ${data.margin_fetched || 0} of ${data.margin_total}`;
+    } else if (isSell && data.margin_reason) {
+      shortlistLine.textContent = `${shownTotal} contracts shortlisted from ${totalMatching} (${data.margin_reason})`;
+    } else {
+      shortlistLine.textContent = `${shownTotal} contracts shortlisted from ${totalMatching}`;
+    }
     if (staleHiddenNote) {
       const staleCnt = data.stale_hidden_count || 0;
       staleHiddenNote.classList.toggle("hidden", staleCnt <= 0);
@@ -641,12 +809,31 @@
     prevBtn.disabled = currentPage <= 1;
     nextBtn.disabled = currentPage >= totalPages;
 
+    renderKpis(data);
     renderTable(data);
     reportVisibleSymbols(data.rows);
   }
 
   async function loadStocks() {
     clearAlert();
+    renderSkeleton();
+    let progressTimer = null;
+    if (selectedSide === "SELL") {
+      shortlistLine.textContent = "Fetching margin...";
+      progressTimer = setInterval(async () => {
+        try {
+          const sr = await fetch("/api/status");
+          if (sr.ok) {
+            const st = await sr.json();
+            if (st.margin_fetching && st.margin_total > 0) {
+              shortlistLine.textContent = `Fetching margin ${st.margin_fetched || 0} of ${st.margin_total}`;
+            }
+          }
+        } catch {
+          // Ignore progress poll errors
+        }
+      }, 400);
+    }
     try {
       const qs = buildQuery(false);
       const resp = await fetch(`/api/stocks/options${qs ? "?" + qs : ""}`);
@@ -658,6 +845,8 @@
       applyPayload(data);
     } catch (err) {
       showAlert(err.message);
+    } finally {
+      if (progressTimer) clearInterval(progressTimer);
     }
   }
 

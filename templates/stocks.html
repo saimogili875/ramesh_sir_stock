@@ -1,6 +1,5 @@
 {% extends "base.html" %}
 {% block title %}F&amp;O Stocks — Options Screener{% endblock %}
-{% block brand_title %}F&amp;O Stocks{% endblock %}
 
 {% block content %}
 <section class="panel controls-panel">
@@ -252,6 +251,24 @@
   </div>
 </section>
 
+<section class="kpi-grid" aria-label="Shortlist summary">
+  <div class="kpi-card">
+    <span class="kpi-label">Qualified</span>
+    <strong id="stock-kpi-qualified" class="kpi-value kpi-pos">0</strong>
+    <span id="stock-kpi-qualified-sub" class="kpi-sub">of 0 contracts</span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Best ROI %</span>
+    <strong id="stock-kpi-best-roi" class="kpi-value kpi-pos">—</strong>
+    <span id="stock-kpi-best-roi-sub" class="kpi-sub">No qualified rows</span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Best Net Profit</span>
+    <strong id="stock-kpi-best-profit" class="kpi-value kpi-pos">—</strong>
+    <span id="stock-kpi-best-profit-sub" class="kpi-sub">No qualified rows</span>
+  </div>
+</section>
+
 <section class="panel">
   <div class="table-toolbar">
     <div class="chip-row hidden" id="stock-class-chips">
@@ -285,9 +302,11 @@
         </tr>
       </thead>
       <tbody id="stock-tbody">
-        <tr>
-          <td colspan="14" class="empty-cell">Loading instruments...</td>
-        </tr>
+        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
       </tbody>
     </table>
   </div>

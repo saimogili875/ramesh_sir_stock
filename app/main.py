@@ -151,6 +151,9 @@ class StockPollerState:
     throttled: bool = False
     effective_hot_poll: float = settings.hot_poll_seconds
     backoff_seconds: float = settings.hot_poll_seconds
+    margin_fetching: bool = False
+    margin_fetched: int = 0
+    margin_total: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -962,6 +965,9 @@ def api_status():
         "poller_reason": stock_poller.poller_reason,
         "last_error": stock_poller.last_error,
         "last_error_time": stock_poller.last_error_time,
+        "margin_fetching": stock_poller.margin_fetching,
+        "margin_fetched": stock_poller.margin_fetched,
+        "margin_total": stock_poller.margin_total,
         **stats,
     }
 
@@ -1751,8 +1757,12 @@ def _build_stock_options_response(
     sort: str = "classification",
     page: int = 1,
     page_size: int = 50,
+    limit_page: bool = True,
     span_margins: Optional[dict[str, Optional[float]]] = None,
     margin_reason: Optional[str] = None,
+    margin_fetching: bool = False,
+    margin_fetched: int = 0,
+    margin_total: int = 0,
 ) -> StockOptionsResponse:
     norm_side = side.strip().upper()
     if norm_side not in ("BUY", "SELL"):
@@ -2046,8 +2056,11 @@ def _build_stock_options_response(
     total_rows = len(computed_rows)
     safe_page_size = max(1, min(page_size, 200))
     safe_page = max(1, page)
-    start_idx = (safe_page - 1) * safe_page_size
-    paged_rows = computed_rows[start_idx : start_idx + safe_page_size]
+    if limit_page:
+        start_idx = (safe_page - 1) * safe_page_size
+        paged_rows = computed_rows[start_idx : start_idx + safe_page_size]
+    else:
+        paged_rows = computed_rows
 
     token_status = get_token_status(db)
     needs_relogin = stock_poller.needs_relogin or token_status["needs_relogin"]
@@ -2099,6 +2112,10 @@ def _build_stock_options_response(
         upstox_connected=upstox_connected,
         needs_relogin=needs_relogin,
         analytics_invalid=bool(token_status.get("analytics_invalid")),
+        margin_fetching=margin_fetching,
+        margin_fetched=margin_fetched,
+        margin_total=margin_total,
+        margin_reason=margin_reason,
         instruments_loading=stock_poller.instruments_loading,
         instruments_updated_at=stock_poller.universe.loaded_at,
         data_incomplete=data_incomplete,
@@ -2153,6 +2170,9 @@ async def _build_stock_options_response_with_margins(
     norm_move_source = "historical" if (move_source or "").strip().lower() == "historical" else "fixed"
     span_margins: dict[str, Optional[float]] = {}
     margin_reason: Optional[str] = None
+    margin_fetching = False
+    margin_fetched = 0
+    margin_total = 0
     historical_moves: dict[str, Optional[float]] = {}
 
     status = get_token_status(db)
@@ -2161,7 +2181,6 @@ async def _build_stock_options_response_with_margins(
     )
 
     if need_preview:
-        # Preview ONLY the current page (page_size <= 200), never the whole universe
         preview = _build_stock_options_response(
             db=db,
             symbol=symbol,
@@ -2189,20 +2208,21 @@ async def _build_stock_options_response_with_margins(
             sort=sort,
             page=page,
             page_size=page_size,
+            limit_page=False if norm_side == "SELL" else True,
         )
 
         # Page-only OI / volume / last_trade_time enrichment when missing
         if is_market_open() and status["token"] and not status["needs_relogin"]:
             missing_quote_keys = [
                 r.instrument_key
-                for r in preview.rows
+                for r in preview.rows[:page_size]
                 if r.instrument_key and r.oi is None
             ]
             if missing_quote_keys:
                 quotes = await fetch_quotes_batch(status["token"], missing_quote_keys)
                 if quotes:
                     quote_upserts = []
-                    for r in preview.rows:
+                    for r in preview.rows[:page_size]:
                         q = quotes.get(r.instrument_key or "")
                         if q:
                             quote_upserts.append(
@@ -2222,7 +2242,7 @@ async def _build_stock_options_response_with_margins(
                         _upsert_stock_rows(db, quote_upserts, source="upstox")
 
         if norm_move_source == "historical" and status["token"] and not status["needs_relogin"]:
-            page_symbols = list({r.symbol for r in preview.rows})
+            page_symbols = list({r.symbol for r in preview.rows[:page_size]})
             for sym in page_symbols:
                 entry = stock_poller.universe.stocks.get(sym)
                 if entry and entry.eq_instrument_key:
@@ -2231,16 +2251,38 @@ async def _build_stock_options_response_with_margins(
                     )
 
         if norm_side == "SELL":
-            items = [
-                (r.instrument_key, r.lot_size)
+            # Filter by BE % >= BE Min first (needs no margin), then fetch margin in batches of 20
+            candidates = [
+                r
                 for r in preview.rows
-                if r.instrument_key and r.lot_size and r.lot_size > 0
+                if r.be_pct is not None
+                and r.be_pct >= be_min
+                and r.price_quality != "SUSPECT"
+                and r.instrument_key
+                and r.lot_size
+                and r.lot_size > 0
             ]
-            span_margins, margin_reason = await _resolve_sell_margins_for_items(
-                status["token"], status["needs_relogin"], items
-            )
-            if not span_margins and margin_reason is None and items:
-                margin_reason = "Margin API failed"
+            items = [(r.instrument_key, r.lot_size) for r in candidates]
+            margin_total = len(items)
+            if not is_market_open():
+                margin_reason = "Market closed"
+            elif not status["token"] or status["needs_relogin"]:
+                margin_reason = "Upstox not connected"
+            elif items:
+                stock_poller.margin_fetching = True
+                stock_poller.margin_fetched = 0
+                stock_poller.margin_total = margin_total
+                try:
+                    for i in range(0, len(items), 20):
+                        batch = items[i : i + 20]
+                        batch_res = await fetch_sell_margins(status["token"], batch)
+                        span_margins.update(batch_res)
+                        margin_fetched = min(margin_total, i + len(batch))
+                        stock_poller.margin_fetched = margin_fetched
+                finally:
+                    stock_poller.margin_fetching = False
+                if not span_margins and margin_reason is None and items:
+                    margin_reason = "Margin API failed"
 
     return _build_stock_options_response(
         db=db,
@@ -2272,6 +2314,9 @@ async def _build_stock_options_response_with_margins(
         page_size=page_size,
         span_margins=span_margins,
         margin_reason=margin_reason,
+        margin_fetching=margin_fetching,
+        margin_fetched=margin_fetched,
+        margin_total=margin_total,
     )
 
 

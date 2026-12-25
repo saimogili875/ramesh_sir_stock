@@ -212,6 +212,10 @@ class StockOptionsResponse(BaseModel):
     upstox_connected: bool = False
     needs_relogin: bool = False
     analytics_invalid: bool = False
+    margin_fetching: bool = False
+    margin_fetched: int = 0
+    margin_total: int = 0
+    margin_reason: Optional[str] = None
     instruments_loading: bool = False
     instruments_updated_at: Optional[str] = None
     data_incomplete: bool = False
