@@ -9,12 +9,23 @@
       <input id="stock-search-input" type="text" placeholder="e.g. RELIANCE, TCS" />
     </label>
 
-    <label class="field">
-      <span>Stock</span>
-      <select id="stock-select">
+    <div class="field">
+      <span>Stocks &amp; Indices</span>
+      <div id="stock-multiselect" class="ms-dropdown">
+        <button type="button" id="stock-ms-btn" class="ms-trigger">All Stocks &amp; Indices</button>
+        <div id="stock-ms-panel" class="ms-panel hidden">
+          <input id="stock-ms-search" type="text" class="ms-search" placeholder="Search stocks or indices..." />
+          <div class="ms-actions">
+            <button type="button" id="stock-ms-select-all" class="btn btn-secondary btn-sm">Select all</button>
+            <button type="button" id="stock-ms-clear" class="btn btn-secondary btn-sm">Clear</button>
+          </div>
+          <div id="stock-ms-list" class="ms-list"></div>
+        </div>
+      </div>
+      <select id="stock-select" class="hidden">
         <option value="ALL">All Stocks</option>
       </select>
-    </label>
+    </div>
 
     <label class="field">
       <span>Expiry</span>
@@ -49,11 +60,6 @@
     </label>
 
     <label class="field hidden">
-      <span>Default move %</span>
-      <input id="stock-default-move" type="number" step="0.5" min="0" value="15" />
-    </label>
-
-    <label class="field hidden">
       <span>Target mode</span>
       <select id="stock-target-mode">
         <option value="fixed" selected>Fixed move from spot</option>
@@ -82,16 +88,6 @@
     <label class="field hidden">
       <span>Max cost (₹)</span>
       <input id="stock-max-cost" type="number" step="500" min="0" placeholder="Optional" />
-    </label>
-
-    <label class="field hidden">
-      <span>Min LTP (₹)</span>
-      <input id="stock-min-ltp" type="number" step="0.5" min="0" value="1" />
-    </label>
-
-    <label class="field hidden">
-      <span>Min OI</span>
-      <input id="stock-min-oi" type="number" step="100" min="0" value="0" />
     </label>
 
     <label class="field hidden">
@@ -133,21 +129,6 @@
       <input id="stock-roi-min" type="number" step="0.5" value="{{ default_roi_min }}" />
     </label>
 
-    <label class="field">
-      <span>Screen refresh</span>
-      <select id="stock-refresh-select">
-        <option value="1">1s</option>
-        <option value="2">2s</option>
-        <option value="5">5s</option>
-        <option value="10" selected>10s</option>
-        <option value="15">15s</option>
-        <option value="20">20s</option>
-        <option value="30">30s</option>
-        <option value="45">45s</option>
-        <option value="60">60s</option>
-      </select>
-    </label>
-
     <label class="field hidden">
       <span>Sort</span>
       <select id="stock-sort-select">
@@ -182,6 +163,42 @@
       <a id="stock-relogin-link" href="/auth/login" class="btn btn-secondary hidden" style="text-decoration:none;">Re-login Upstox</a>
     </div>
   </div>
+
+  <details id="stock-advanced-details" class="advanced-details">
+    <summary>Advanced</summary>
+    <div class="advanced-grid">
+      <label class="field">
+        <span>Stock Move %</span>
+        <input id="stock-default-move" type="number" step="0.5" min="0" value="{{ default_move_pct|default(15) }}" />
+      </label>
+      <label class="field">
+        <span>Index Move %</span>
+        <input id="stock-index-move" type="number" step="0.5" min="0" value="{{ default_index_move_pct|default(5) }}" />
+      </label>
+      <label class="field">
+        <span>Min LTP (₹)</span>
+        <input id="stock-min-ltp" type="number" step="0.5" min="0" value="{{ default_min_ltp|default(1) }}" />
+      </label>
+      <label class="field">
+        <span>Min OI</span>
+        <input id="stock-min-oi" type="number" step="100" min="0" value="{{ default_min_oi|default(0) }}" />
+      </label>
+      <label class="field">
+        <span>Screen refresh</span>
+        <select id="stock-refresh-select">
+          <option value="1">1s</option>
+          <option value="2">2s</option>
+          <option value="5">5s</option>
+          <option value="10" selected>10s</option>
+          <option value="15">15s</option>
+          <option value="20">20s</option>
+          <option value="30">30s</option>
+          <option value="45">45s</option>
+          <option value="60">60s</option>
+        </select>
+      </label>
+    </div>
+  </details>
 
   <div class="meta-strip">
     <span id="stock-status-line">Loaded 0 of 0 F&amp;O stocks | Last fetch — | Hot: 0 stocks @{{ hot_poll_seconds|int }}s | Others @{{ warm_sweep_seconds|int }}s</span>

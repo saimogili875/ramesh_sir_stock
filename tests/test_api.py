@@ -491,7 +491,8 @@ def test_nifty_lot_size_from_instruments_with_env_fallback(client: TestClient):
     ]
     uni = parse_nse_instruments(raw_items, today_ist="2026-12-01")
     assert uni.nifty_lot_size == 75
-    assert "NIFTY" not in uni.stocks
+    assert "NIFTY" in uni.stocks
+    assert uni.stocks["NIFTY"].lot_size == 75
 
     stock_poller.universe = uni
     res = client.get("/api/options").json()

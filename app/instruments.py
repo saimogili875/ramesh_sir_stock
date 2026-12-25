@@ -14,6 +14,7 @@ import httpx
 
 IST = ZoneInfo("Asia/Kolkata")
 NSE_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+SUPPORTED_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
 INDEX_SYMBOLS = {
     "NIFTY",
     "BANKNIFTY",
@@ -39,6 +40,8 @@ class StockUniverseEntry:
     symbol: str
     eq_instrument_key: str
     lot_size: int
+    is_index: bool = False
+    settlement_type: str = "physical"
     contracts_by_expiry: dict[str, list[StockContract]] = field(default_factory=dict)
     strikes_by_expiry: dict[str, list[float]] = field(default_factory=dict)
 
@@ -72,18 +75,24 @@ def parse_nse_instruments(
     raw_items: list[dict[str, Any]],
     today_ist: Optional[str] = None,
 ) -> StockUniverse:
-    """Build the NSE_FO equity stock option universe, excluding index options."""
+    """Build the NSE_FO stock + supported index (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY) universe."""
     eq_keys: dict[str, str] = {}
+    index_keys: dict[str, str] = {}
     for item in raw_items:
-        if item.get("segment") != "NSE_EQ":
-            continue
-        inst_type = str(item.get("instrument_type") or "EQ").upper()
-        if inst_type not in ("EQ", ""):
-            continue
-        symbol = str(item.get("trading_symbol") or "").strip().upper()
-        key = str(item.get("instrument_key") or "").strip()
-        if symbol and key and symbol not in INDEX_SYMBOLS:
-            eq_keys[symbol] = key
+        seg = item.get("segment")
+        if seg == "NSE_EQ":
+            inst_type = str(item.get("instrument_type") or "EQ").upper()
+            if inst_type not in ("EQ", ""):
+                continue
+            symbol = str(item.get("trading_symbol") or "").strip().upper()
+            key = str(item.get("instrument_key") or "").strip()
+            if symbol and key and symbol not in INDEX_SYMBOLS:
+                eq_keys[symbol] = key
+        elif seg == "NSE_INDEX":
+            symbol = str(item.get("trading_symbol") or "").strip().upper()
+            key = str(item.get("instrument_key") or "").strip()
+            if symbol in SUPPORTED_INDICES and key:
+                index_keys[symbol] = key
 
     stocks: dict[str, StockUniverseEntry] = {}
     all_expiries: set[str] = set()
@@ -109,14 +118,22 @@ def parse_nse_instruments(
                 if parsed_lot > 0:
                     nifty_lot_size = parsed_lot
 
+        is_supported_index = symbol in SUPPORTED_INDICES
         underlying_type = str(item.get("underlying_type") or "").strip().upper()
-        if underlying_type == "INDEX":
-            continue
-
-        if not symbol or symbol in INDEX_SYMBOLS:
-            continue
-        if symbol not in eq_keys:
-            continue
+        if not is_supported_index:
+            if underlying_type == "INDEX":
+                continue
+            if not symbol or symbol in INDEX_SYMBOLS:
+                continue
+            if symbol not in eq_keys:
+                continue
+            spot_key = eq_keys[symbol]
+        else:
+            spot_key = (
+                str(item.get("underlying_key") or "").strip()
+                or index_keys.get(symbol)
+                or f"NSE_INDEX|{symbol}"
+            )
 
         expiry = _normalize_expiry(item.get("expiry"))
         strike_raw = item.get("strike_price")
@@ -134,8 +151,10 @@ def parse_nse_instruments(
         if entry is None:
             entry = StockUniverseEntry(
                 symbol=symbol,
-                eq_instrument_key=eq_keys[symbol],
+                eq_instrument_key=spot_key,
                 lot_size=lot_size,
+                is_index=is_supported_index,
+                settlement_type="cash" if is_supported_index else "physical",
             )
             stocks[symbol] = entry
 

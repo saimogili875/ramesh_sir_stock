@@ -45,7 +45,8 @@ async def send_waha_text(
     base = (waha_url or settings.waha_url or "").rstrip("/")
     key = api_key if api_key is not None else settings.waha_api_key
     sess = session or settings.waha_session or "default"
-    target = normalize_chat_id(chat_id or settings.whatsapp_owner)
+    default_owner = (settings.whatsapp_owner or "").split(",")[0].strip()
+    target = normalize_chat_id(chat_id or default_owner)
 
     if not base or not key or not target:
         return False, "WAHA_URL, WAHA_API_KEY, or WHATSAPP_OWNER not configured"

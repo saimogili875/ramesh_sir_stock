@@ -39,6 +39,7 @@ class Settings:
     )
     roi_min_pct: float = float(os.getenv("ROI_MIN_PCT", "6"))
     default_move_pct: float = float(os.getenv("DEFAULT_MOVE_PCT", "15"))
+    index_default_move_pct: float = float(os.getenv("INDEX_DEFAULT_MOVE_PCT", "5"))
     extra_move_pct: float = float(os.getenv("EXTRA_MOVE_PCT", "5"))
     sell_scenario: str = os.getenv("SELL_SCENARIO", "flat")
     poll_seconds: float = float(os.getenv("POLL_SECONDS", "5"))

@@ -132,11 +132,17 @@ def client():
     app.dependency_overrides.clear()
 
 
-def test_instruments_parser_excludes_indices_and_reads_lot_size():
+def test_instruments_parser_includes_supported_indices_and_reads_lot_size():
     universe = parse_nse_instruments(_sample_nse_items(), today_ist="2026-12-01")
-    assert set(universe.stocks.keys()) == {"RELIANCE", "TCS", "INFY"}
-    assert "NIFTY" not in universe.stocks
-    assert "BANKNIFTY" not in universe.stocks
+    assert set(universe.stocks.keys()) == {"RELIANCE", "TCS", "INFY", "NIFTY", "BANKNIFTY"}
+    assert universe.stocks["NIFTY"].is_index is True
+    assert universe.stocks["NIFTY"].settlement_type == "cash"
+    assert universe.stocks["NIFTY"].lot_size == 65
+    assert universe.stocks["BANKNIFTY"].is_index is True
+    assert universe.stocks["BANKNIFTY"].settlement_type == "cash"
+    assert universe.stocks["BANKNIFTY"].lot_size == 30
+    assert universe.stocks["RELIANCE"].is_index is False
+    assert universe.stocks["RELIANCE"].settlement_type == "physical"
     assert universe.stocks["RELIANCE"].lot_size == 500
     assert universe.stocks["TCS"].lot_size == 175
     assert universe.nearest_expiry == "2026-12-31"
@@ -155,7 +161,7 @@ def test_instruments_cached_fallback_on_download_failure(tmp_path: Path):
             raise RuntimeError("offline")
 
     universe = asyncio.run(load_or_download_instruments(cache_file, client=FailingClient()))
-    assert set(universe.stocks.keys()) == {"RELIANCE", "TCS", "INFY"}
+    assert set(universe.stocks.keys()) == {"RELIANCE", "TCS", "INFY", "NIFTY", "BANKNIFTY"}
     assert universe.warning is not None
     assert "cached" in universe.warning.lower()
 
@@ -185,7 +191,7 @@ def test_tier_selection_and_warm_rotation():
         )
         assert hot == ["RELIANCE"]
         seen_warm.update(warm)
-    assert seen_warm == {"TCS", "INFY"}
+    assert seen_warm == {"TCS", "INFY", "NIFTY", "BANKNIFTY"}
 
 
 def test_stock_poller_upserts_and_skips_when_closed_or_no_token(client: TestClient, monkeypatch):

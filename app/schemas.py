@@ -168,6 +168,9 @@ class StockOptionRowComputed(BaseModel):
     no_data_reason: Optional[str] = None
     target_used: Optional[float] = None
     price_age_seconds: Optional[float] = None
+    is_old: bool = False
+    is_index: bool = False
+    settlement_type: str = "physical"
     instrument_key: Optional[str] = None
     margin_fetched_at: Optional[str] = None
 
@@ -196,6 +199,7 @@ class StockOptionsResponse(BaseModel):
     symbols: list[str]
     selected_expiry: Optional[str] = None
     expiries: list[str] = Field(default_factory=list)
+    expiries_by_symbol: dict[str, list[str]] = Field(default_factory=dict)
     target_price: Optional[float]
     total_matching: int = 0
     total_rows: int = 0
@@ -228,6 +232,10 @@ class StockOptionsResponse(BaseModel):
     warning: Optional[str] = None
     counts: dict[str, int] = Field(default_factory=dict)
     rows: list[StockOptionRowComputed]
+    best_roi_pct: Optional[float] = None
+    best_roi_label: Optional[str] = None
+    best_net_profit: Optional[float] = None
+    best_net_profit_label: Optional[str] = None
     data_date: str = "live"
     available_data_dates: list[str] = Field(default_factory=list)
     hist_job_running: bool = False

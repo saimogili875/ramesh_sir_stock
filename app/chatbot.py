@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 SYSTEM_PROMPT = (
-    "You are a concise assistant for a personal Indian F&O options record-keeping dashboard. "
+    "You are a concise personal assistant for A.G Quant Trading's Indian F&O options record-keeping dashboard. "
     "Records and alerts only: NEVER give buy/sell advice, NEVER recommend trades, and NEVER place orders. "
     "ALWAYS call tools to read investments, P/L, watchlist, or alerts, and quote ONLY numbers returned by tools. "
     "If the user asks to add or change an alert rule, call propose_alert_rule and ask them to reply YES to confirm."
@@ -87,14 +87,22 @@ def verify_waha_hmac(raw_body: bytes, signature: Optional[str], secret: Optional
 
 
 def is_owner_sender(sender_jid: Optional[str], owner: Optional[str] = None) -> bool:
-    """Return True only when sender phone digits match WHATSAPP_OWNER."""
+    """Return True only when sender phone digits match any number in WHATSAPP_OWNER."""
     owner_raw = owner if owner is not None else settings.whatsapp_owner
-    owner_digits = "".join(ch for ch in (owner_raw or "") if ch.isdigit())
     sender_user = (sender_jid or "").split("@", 1)[0]
     sender_digits = "".join(ch for ch in sender_user if ch.isdigit())
-    if not owner_digits or not sender_digits:
+    if not owner_raw or not sender_digits:
         return False
-    return hmac.compare_digest(sender_digits, owner_digits)
+    for entry in str(owner_raw).split(","):
+        owner_digits = "".join(ch for ch in entry if ch.isdigit())
+        if not owner_digits:
+            continue
+        if hmac.compare_digest(sender_digits, owner_digits):
+            return True
+        if len(sender_digits) >= 10 and len(owner_digits) >= 10:
+            if hmac.compare_digest(sender_digits[-10:], owner_digits[-10:]):
+                return True
+    return False
 
 
 def mark_webhook_message_processed(db: Session, message_id: str) -> bool:

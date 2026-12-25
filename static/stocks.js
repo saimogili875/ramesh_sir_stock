@@ -1,5 +1,6 @@
 (() => {
   const REFRESH_STORAGE_KEY = "stocks_refresh_interval";
+  const FILTERS_STORAGE_KEY = "stocks_filters_v1";
 
   const searchInput = document.getElementById("stock-search-input");
   const stockSelect = document.getElementById("stock-select");
@@ -13,6 +14,14 @@
   const targetHint = document.getElementById("stock-target-hint");
   const resetTargetLink = document.getElementById("stock-reset-target");
   const defaultMoveInput = document.getElementById("stock-default-move");
+  const indexMoveInput = document.getElementById("stock-index-move");
+  const msBtn = document.getElementById("stock-ms-btn");
+  const msPanel = document.getElementById("stock-ms-panel");
+  const msSearch = document.getElementById("stock-ms-search");
+  const msSelectAll = document.getElementById("stock-ms-select-all");
+  const msClear = document.getElementById("stock-ms-clear");
+  const msList = document.getElementById("stock-ms-list");
+  const INDEX_SET = new Set(["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"]);
   const targetModeSelect = document.getElementById("stock-target-mode");
   const extraMoveInput = document.getElementById("stock-extra-move");
   const moveSourceSelect = document.getElementById("stock-move-source");
@@ -87,6 +96,90 @@
   let lastVisibleSentKey = "";
   let histPollTimer = null;
   let starredKeys = new Set();
+  let selectedSymbolsSet = new Set();
+  let allAvailableSymbols = [];
+  let savedSymbolPending = null;
+  let savedExpiryPending = null;
+  let savedDataDatePending = null;
+
+  function saveFilters() {
+    try {
+      const payload = {
+        selectedType,
+        selectedSide,
+        selectedClass,
+        symbol: selectedSymbolsSet.size > 0 ? Array.from(selectedSymbolsSet).join(",") : "ALL",
+        expiry: expirySelect ? expirySelect.value : "",
+        dataDate: dataDateSelect ? dataDateSelect.value : "live",
+        beMin: beMinInput ? beMinInput.value : "",
+        beMax: beMaxInput ? beMaxInput.value : "",
+        roiMin: roiMinInput ? roiMinInput.value : "",
+        pageSize: pageSizeSelect ? pageSizeSelect.value : "50",
+        sort: sortSelect ? sortSelect.value : "classification",
+        search: searchInput ? searchInput.value : "",
+        maxCost: maxCostInput ? maxCostInput.value : "",
+        minLtp: minLtpInput ? minLtpInput.value : "",
+        minOi: minOiInput ? minOiInput.value : "",
+        staleMin: staleMinInput ? staleMinInput.value : "",
+        defaultMove: defaultMoveInput ? defaultMoveInput.value : "",
+        indexMove: indexMoveInput ? indexMoveInput.value : "",
+      };
+      localStorage.setItem(FILTERS_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function restoreFilters() {
+    try {
+      const raw = localStorage.getItem(FILTERS_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== "object") return;
+
+      if (saved.selectedType && ["ALL", "CE", "PE"].includes(saved.selectedType)) {
+        selectedType = saved.selectedType;
+        typeButtons.forEach((b) => b.classList.toggle("active", b.dataset.type === selectedType));
+      }
+      if (saved.selectedSide && ["BUY", "SELL"].includes(saved.selectedSide)) {
+        selectedSide = saved.selectedSide;
+        sideButtons.forEach((b) => b.classList.toggle("active", b.dataset.side === selectedSide));
+      }
+      if (saved.selectedClass) {
+        selectedClass = saved.selectedClass;
+        classChips.forEach((c) => c.classList.toggle("active", c.dataset.class === selectedClass));
+        if (includePartialCheckbox && (selectedClass === "QUALIFIED" || selectedClass === "QUALIFIED,PARTIAL")) {
+          includePartialCheckbox.checked = selectedClass === "QUALIFIED,PARTIAL";
+        }
+      }
+      if (beMinInput && saved.beMin !== undefined && saved.beMin !== "") beMinInput.value = saved.beMin;
+      if (beMaxInput && saved.beMax !== undefined) beMaxInput.value = saved.beMax;
+      if (roiMinInput && saved.roiMin !== undefined && saved.roiMin !== "") roiMinInput.value = saved.roiMin;
+      if (pageSizeSelect && saved.pageSize) pageSizeSelect.value = saved.pageSize;
+      if (sortSelect && saved.sort) sortSelect.value = saved.sort;
+      if (searchInput && saved.search !== undefined) searchInput.value = saved.search;
+      if (maxCostInput && saved.maxCost !== undefined) maxCostInput.value = saved.maxCost;
+      if (minLtpInput && saved.minLtp !== undefined && saved.minLtp !== "") minLtpInput.value = saved.minLtp;
+      if (minOiInput && saved.minOi !== undefined && saved.minOi !== "") minOiInput.value = saved.minOi;
+      if (staleMinInput && saved.staleMin !== undefined && saved.staleMin !== "") staleMinInput.value = saved.staleMin;
+      if (defaultMoveInput && saved.defaultMove !== undefined && saved.defaultMove !== "") defaultMoveInput.value = saved.defaultMove;
+      if (indexMoveInput && saved.indexMove !== undefined && saved.indexMove !== "") indexMoveInput.value = saved.indexMove;
+
+      if (saved.symbol && saved.symbol !== "ALL") {
+        savedSymbolPending = saved.symbol;
+        selectedSymbolsSet = new Set(
+          String(saved.symbol)
+            .split(",")
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean)
+        );
+      }
+      if (saved.expiry) savedExpiryPending = saved.expiry;
+      if (saved.dataDate) savedDataDatePending = saved.dataDate;
+    } catch {
+      // Ignore malformed storage
+    }
+  }
 
   const savedRefresh = localStorage.getItem(REFRESH_STORAGE_KEY);
   if (savedRefresh && ["1", "2", "5", "10", "15", "20", "30", "45", "60"].includes(savedRefresh)) {
@@ -158,6 +251,22 @@
     return Number(val).toLocaleString("en-IN");
   }
 
+  function fmtRowTimeIST(isoString) {
+    if (!isoString) return "No data";
+    const dt = new Date(isoString);
+    if (Number.isNaN(dt.getTime())) return "No data";
+    return (
+      new Intl.DateTimeFormat("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      }).format(dt) + " IST"
+    );
+  }
+
   function fmtIST(isoString) {
     if (!isoString) return "—";
     const dt = new Date(isoString);
@@ -189,13 +298,76 @@
     return newestIso;
   }
 
+  function syncMultiSelectButton() {
+    if (!msBtn) return;
+    if (selectedSymbolsSet.size === 0) {
+      msBtn.textContent = "All Stocks & Indices";
+    } else if (selectedSymbolsSet.size === 1) {
+      msBtn.textContent = Array.from(selectedSymbolsSet)[0];
+    } else {
+      msBtn.textContent = `${selectedSymbolsSet.size} selected`;
+    }
+    if (stockSelect) {
+      stockSelect.value = selectedSymbolsSet.size === 1 ? Array.from(selectedSymbolsSet)[0] : "ALL";
+    }
+  }
+
+  function renderMultiSelectList() {
+    if (!msList) return;
+    const q = (msSearch ? msSearch.value : "").trim().toUpperCase();
+    msList.textContent = "";
+    const filtered = q ? allAvailableSymbols.filter((s) => s.includes(q)) : allAvailableSymbols;
+    const indices = filtered.filter((s) => INDEX_SET.has(s));
+    const stocks = filtered.filter((s) => !INDEX_SET.has(s));
+
+    const appendGroup = (label, items) => {
+      if (!items.length) return;
+      const hdr = document.createElement("div");
+      hdr.className = "ms-group-label";
+      hdr.textContent = label;
+      msList.appendChild(hdr);
+      for (const sym of items) {
+        const row = document.createElement("label");
+        row.className = "ms-item";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = sym;
+        cb.checked = selectedSymbolsSet.has(sym);
+        cb.addEventListener("change", () => {
+          if (cb.checked) selectedSymbolsSet.add(sym);
+          else selectedSymbolsSet.delete(sym);
+          syncMultiSelectButton();
+          syncStockLockState();
+          currentPage = 1;
+          applyAndReconnect();
+        });
+        const span = document.createElement("span");
+        span.textContent = sym;
+        row.appendChild(cb);
+        row.appendChild(span);
+        msList.appendChild(row);
+      }
+    };
+
+    appendGroup("Indices", indices);
+    appendGroup("Stocks", stocks);
+    if (!indices.length && !stocks.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted small-text";
+      empty.style.padding = "0.4rem";
+      empty.textContent = "No match";
+      msList.appendChild(empty);
+    }
+  }
+
   function buildQuery(includeInterval = false) {
     const params = new URLSearchParams();
-    const singleStock = Boolean(stockSelect.value && stockSelect.value !== "ALL");
-    if (singleStock) {
-      params.set("symbol", stockSelect.value);
-      if (spotInput.value !== "") params.set("spot_price", spotInput.value);
-      if (targetInput.value !== "") params.set("target_price", targetInput.value);
+    if (selectedSymbolsSet.size > 0) {
+      params.set("symbol", Array.from(selectedSymbolsSet).join(","));
+      if (selectedSymbolsSet.size === 1) {
+        if (spotInput.value !== "") params.set("spot_price", spotInput.value);
+        if (targetInput.value !== "") params.set("target_price", targetInput.value);
+      }
     }
     if (searchInput.value.trim()) params.set("search", searchInput.value.trim());
     if (expirySelect.value) params.set("expiry", expirySelect.value);
@@ -203,6 +375,7 @@
       params.set("data_date", dataDateSelect.value);
     }
     if (defaultMoveInput.value !== "") params.set("default_move_pct", defaultMoveInput.value);
+    if (indexMoveInput && indexMoveInput.value !== "") params.set("index_default_move_pct", indexMoveInput.value);
     if (targetModeSelect) params.set("target_mode", targetModeSelect.value || "fixed");
     if (extraMoveInput && extraMoveInput.value !== "") params.set("extra_move_pct", extraMoveInput.value);
     if (moveSourceSelect) params.set("move_source", moveSourceSelect.value || "fixed");
@@ -233,8 +406,18 @@
     const key = list.join(",");
     if (key === lastSymbolsKey) return;
     lastSymbolsKey = key;
+    allAvailableSymbols = list.slice();
 
-    const current = selected || stockSelect.value || "ALL";
+    const current = savedSymbolPending || selected || stockSelect.value || "ALL";
+    savedSymbolPending = null;
+    if (current && current !== "ALL" && selectedSymbolsSet.size === 0) {
+      selectedSymbolsSet = new Set(
+        String(current)
+          .split(",")
+          .map((s) => s.trim().toUpperCase())
+          .filter((s) => list.includes(s))
+      );
+    }
     stockSelect.innerHTML = "";
     const allOpt = document.createElement("option");
     allOpt.value = "ALL";
@@ -247,13 +430,18 @@
       if (sym === current) opt.selected = true;
       stockSelect.appendChild(opt);
     }
+    syncMultiSelectButton();
+    renderMultiSelectList();
     syncStockLockState();
   }
 
   function renderDataDates(dates, selected) {
     if (!dataDateSelect) return;
     const list = dates || [];
-    const curVal = selected && selected !== "live" ? selected : (dataDateSelect.value || "live");
+    const curVal =
+      savedDataDatePending ||
+      (selected && selected !== "live" ? selected : (dataDateSelect.value || "live"));
+    savedDataDatePending = null;
     const key = `${list.join(",")}|${curVal}`;
     if (key === lastDataDatesKey) return;
     lastDataDatesKey = key;
@@ -274,9 +462,16 @@
     }
   }
 
-  function renderExpiries(expiries, selected) {
+  function renderExpiries(expiries, selected, expiriesBySymbol) {
     const list = expiries || [];
-    const key = `${list.join(",")}|${selected || ""}`;
+    const effSelected =
+      savedExpiryPending && (list.includes(savedExpiryPending) || savedExpiryPending === "ALL")
+        ? savedExpiryPending
+        : selected;
+    savedExpiryPending = null;
+    const bySym = expiriesBySymbol || {};
+    const symKeys = Object.keys(bySym).sort();
+    const key = `${list.join(",")}|${effSelected || ""}|${symKeys.length <= 10 ? symKeys.join(",") : symKeys.length}`;
     if (key === lastExpiriesKey) return;
     lastExpiriesKey = key;
 
@@ -284,21 +479,36 @@
     if (list.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "No expiries yet";
+      opt.textContent = "No valid expiries";
       expirySelect.appendChild(opt);
       return;
     }
-    for (const exp of list) {
-      const opt = document.createElement("option");
-      opt.value = exp;
-      opt.textContent = exp;
-      if (exp === selected) opt.selected = true;
-      expirySelect.appendChild(opt);
+    if (symKeys.length > 1 && symKeys.length <= 10) {
+      for (const sym of symKeys) {
+        const grp = document.createElement("optgroup");
+        grp.label = sym;
+        for (const exp of bySym[sym] || []) {
+          const opt = document.createElement("option");
+          opt.value = exp;
+          opt.textContent = exp;
+          if (exp === effSelected) opt.selected = true;
+          grp.appendChild(opt);
+        }
+        expirySelect.appendChild(grp);
+      }
+    } else {
+      for (const exp of list) {
+        const opt = document.createElement("option");
+        opt.value = exp;
+        opt.textContent = exp;
+        if (exp === effSelected) opt.selected = true;
+        expirySelect.appendChild(opt);
+      }
     }
     const allExp = document.createElement("option");
     allExp.value = "ALL";
     allExp.textContent = "All Expiries";
-    if (selected === null && expirySelect.value === "ALL") allExp.selected = true;
+    if ((effSelected === null && expirySelect.value === "ALL") || effSelected === "ALL") allExp.selected = true;
     expirySelect.appendChild(allExp);
   }
 
@@ -334,7 +544,15 @@
     }
   }
 
+  const prefersReducedMotion =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  if (tbody) tbody.classList.add("tbody-fade");
+
   function flashCell(td) {
+    if (prefersReducedMotion) return;
     td.classList.remove("cell-flash");
     void td.offsetWidth;
     td.classList.add("cell-flash");
@@ -364,39 +582,82 @@
     }
     const cells = tr.children;
 
-    // 0: Freshness dot + Stock (XSS-safe textContent)
+    // 0: Freshness dot + Stock + Data time + Old/Cash badge (XSS-safe textContent)
     cells[0].className = "";
-    let dot = cells[0].querySelector("span.fresh-dot");
-    let strong = cells[0].querySelector("strong");
-    if (!dot || !strong) {
-      cells[0].textContent = "";
-      dot = document.createElement("span");
-      strong = document.createElement("strong");
-      cells[0].appendChild(dot);
-      cells[0].appendChild(strong);
-    }
-    const dotCls = `fresh-dot ${freshnessDotClass(row.price_age_seconds)}`;
-    if (dot.className !== dotCls) dot.className = dotCls;
-    dot.title =
-      row.price_age_seconds !== null && row.price_age_seconds !== undefined
-        ? `Age: ${row.price_age_seconds}s`
-        : "Age unknown";
-    if (strong.textContent !== row.symbol) strong.textContent = row.symbol;
+    const rowTimeIso = row.last_trade_time || row.updated_at || "";
+    const isIdx = Boolean(row.is_index || INDEX_SET.has(row.symbol));
+    const stockKey = `${row.symbol}|${row.price_age_seconds}|${rowTimeIso}|${row.is_old ? 1 : 0}|${isIdx ? 1 : 0}`;
+    setCompositeCell(
+      cells[0],
+      stockKey,
+      () => {
+        cells[0].textContent = "";
+        const topLine = document.createElement("div");
+        const dot = document.createElement("span");
+        dot.className = `fresh-dot ${freshnessDotClass(row.price_age_seconds)}`;
+        dot.title =
+          row.price_age_seconds !== null && row.price_age_seconds !== undefined
+            ? `Age: ${row.price_age_seconds}s`
+            : "Age unknown";
+        const strong = document.createElement("strong");
+        strong.textContent = row.symbol;
+        topLine.appendChild(dot);
+        topLine.appendChild(strong);
+        if (isIdx) {
+          const idxBadge = document.createElement("span");
+          idxBadge.className = "badge badge-info";
+          idxBadge.style.marginLeft = "0.35rem";
+          idxBadge.textContent = "Cash";
+          idxBadge.title = "Index option (cash-settled)";
+          topLine.appendChild(idxBadge);
+        }
+        if (row.is_old) {
+          const oldBadge = document.createElement("span");
+          oldBadge.className = "badge badge-partial";
+          oldBadge.style.marginLeft = "0.35rem";
+          oldBadge.textContent = "Old";
+          oldBadge.title = "Saved price is old (older than 15m or from an earlier day)";
+          topLine.appendChild(oldBadge);
+        }
+        cells[0].appendChild(topLine);
+
+        const timeSub = document.createElement("div");
+        timeSub.className = "muted small-text";
+        timeSub.textContent = fmtRowTimeIST(rowTimeIso);
+        cells[0].appendChild(timeSub);
+      },
+      false
+    );
 
     // 1: Expiry
-    setCellText(cells[1], row.expiry, "", false);
+    setCellText(cells[1], row.expiry || "No data", "", false);
     // 2: Spot
-    setCellText(cells[2], fmtNum(row.spot_price, 2), "num", allowFlash);
+    setCellText(
+      cells[2],
+      row.spot_price !== null && row.spot_price !== undefined ? fmtNum(row.spot_price, 2) : "No data",
+      "num",
+      allowFlash
+    );
     // 3: Strike
     setCellText(cells[3], fmtInt(row.strike), "num", false);
     // 4: CE/PE
     setCellText(cells[4], row.option_type, "", false);
     // 5: LTP
-    setCellText(cells[5], fmtNum(row.ltp, 2), "num", allowFlash);
+    setCellText(
+      cells[5],
+      row.ltp !== null && row.ltp !== undefined ? fmtNum(row.ltp, 2) : "No data",
+      "num",
+      allowFlash
+    );
     // 6: BE
-    setCellText(cells[6], fmtNum(row.break_even, 2), "num", allowFlash);
+    setCellText(
+      cells[6],
+      row.break_even !== null && row.break_even !== undefined ? fmtNum(row.break_even, 2) : "No data",
+      "num",
+      allowFlash
+    );
     // 7: Signed BE % + tooltip
-    let beText = "—";
+    let beText = "No data";
     if (row.be_pct !== null && row.be_pct !== undefined) {
       const sign = row.be_pct > 0 ? "+" : "";
       beText = `${sign}${fmtNum(row.be_pct, 2)}%`;
@@ -420,7 +681,7 @@
         cells[8].textContent = "";
         const roiMain = document.createElement("div");
         roiMain.textContent =
-          row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 2) + "%" : "—";
+          row.roi_pct !== null && row.roi_pct !== undefined ? fmtNum(row.roi_pct, 2) + "%" : "No data";
         cells[8].appendChild(roiMain);
         if (row.target_used !== null && row.target_used !== undefined) {
           const tSub = document.createElement("div");
@@ -442,12 +703,6 @@
           thinTag.title = "ROI here comes almost entirely from the assumed move";
           cells[8].appendChild(thinTag);
         }
-        if (row.margin_fetched_at) {
-          const tsSub = document.createElement("div");
-          tsSub.className = "muted small-text";
-          tsSub.textContent = `Fetched ${row.margin_fetched_at}`;
-          cells[12].appendChild(tsSub);
-        }
       },
       allowFlash
     );
@@ -462,7 +717,7 @@
     const profText =
       row.profit_at_target !== null && row.profit_at_target !== undefined
         ? (row.profit_at_target >= 0 ? "₹" : "-₹") + fmtNum(Math.abs(row.profit_at_target), 2)
-        : "—";
+        : "No data";
     setCellText(cells[9], profText, profClass, allowFlash);
 
     // 10: Net ROI % (after entry + exit charges)
@@ -473,7 +728,7 @@
         ? "num pos"
         : "num neg";
     const netRoiText =
-      row.net_roi_pct !== null && row.net_roi_pct !== undefined ? fmtNum(row.net_roi_pct, 2) + "%" : "—";
+      row.net_roi_pct !== null && row.net_roi_pct !== undefined ? fmtNum(row.net_roi_pct, 2) + "%" : "No data";
     setCellText(cells[10], netRoiText, netRoiClass, allowFlash);
 
     // 11: Net Profit (Rs) (after entry + exit charges)
@@ -486,11 +741,11 @@
     const netProfText =
       row.net_profit !== null && row.net_profit !== undefined
         ? (row.net_profit >= 0 ? "₹" : "-₹") + fmtNum(Math.abs(row.net_profit), 2)
-        : "—";
+        : "No data";
     setCellText(cells[11], netProfText, netProfClass, allowFlash);
 
     // 12: Cost / Margin (always LTP * lot for BUY without charges added; blocked margin for SELL)
-    let marginText = "—";
+    let marginText = "No data";
     if (row.margin !== null && row.margin !== undefined) {
       marginText = "₹" + fmtNum(row.margin, 2);
     } else if (selectedSide === "SELL") {
@@ -687,7 +942,13 @@
       }
     }
 
-    if (bestRoiRow) {
+    const hasServerRoi = data.best_roi_pct !== null && data.best_roi_pct !== undefined;
+    const hasServerProfit = data.best_net_profit !== null && data.best_net_profit !== undefined;
+    if (hasServerRoi) {
+      roiEl.textContent = `${fmtNum(data.best_roi_pct, 2)}%`;
+      roiEl.className = `kpi-value ${data.best_roi_pct >= 0 ? "kpi-pos" : "kpi-neg"}`;
+      if (roiSub) roiSub.textContent = data.best_roi_label || "All matching";
+    } else if (bestRoiRow) {
       roiEl.textContent = `${fmtNum(bestRoiRow.roi_pct, 2)}%`;
       roiEl.className = `kpi-value ${bestRoiRow.roi_pct >= 0 ? "kpi-pos" : "kpi-neg"}`;
       if (roiSub) roiSub.textContent = `${bestRoiRow.symbol} ${fmtInt(bestRoiRow.strike)} ${bestRoiRow.option_type}`;
@@ -697,7 +958,12 @@
       if (roiSub) roiSub.textContent = "No data";
     }
 
-    if (bestProfitRow) {
+    if (hasServerProfit) {
+      const sign = data.best_net_profit < 0 ? "-" : "";
+      profEl.textContent = `${sign}₹${fmtNum(Math.abs(data.best_net_profit), 2)}`;
+      profEl.className = `kpi-value ${data.best_net_profit >= 0 ? "kpi-pos" : "kpi-neg"}`;
+      if (profSub) profSub.textContent = data.best_net_profit_label || "All matching";
+    } else if (bestProfitRow) {
       const sign = bestProfitVal < 0 ? "-" : "";
       profEl.textContent = `${sign}₹${fmtNum(Math.abs(bestProfitVal), 2)}`;
       profEl.className = `kpi-value ${bestProfitVal >= 0 ? "kpi-pos" : "kpi-neg"}`;
@@ -709,8 +975,8 @@
     }
   }
 
-  function renderSkeleton() {
-    if (!tbody || tbody.querySelector("tr[data-key]")) return;
+  function renderSkeleton(force = false) {
+    if (!tbody || (!force && tbody.querySelector("tr[data-key]"))) return;
     tbody.innerHTML = "";
     for (let i = 0; i < 5; i += 1) {
       const tr = document.createElement("tr");
@@ -831,7 +1097,7 @@
     }
 
     renderSymbols(data.symbols, data.selected_symbol);
-    renderExpiries(data.expiries, data.selected_expiry);
+    renderExpiries(data.expiries, data.selected_expiry, data.expiries_by_symbol);
     renderDataDates(data.available_data_dates, data.data_date);
 
     if (dataDateBanner) {
@@ -918,9 +1184,13 @@
     reportVisibleSymbols(data.rows);
   }
 
-  async function loadStocks() {
+  async function loadStocks(isFilterChange = false) {
     clearAlert();
-    renderSkeleton();
+    if (tbody && isFilterChange) tbody.classList.add("tbody-fading");
+    const skelTimer = isFilterChange
+      ? setTimeout(() => renderSkeleton(true), 120)
+      : null;
+    if (!isFilterChange) renderSkeleton(false);
     let progressTimer = null;
     if (selectedSide === "SELL") {
       shortlistLine.textContent = "Fetching margin...";
@@ -950,6 +1220,8 @@
     } catch (err) {
       showAlert(err.message);
     } finally {
+      if (skelTimer) clearTimeout(skelTimer);
+      if (tbody) tbody.classList.remove("tbody-fading");
       if (progressTimer) clearInterval(progressTimer);
     }
   }
@@ -988,7 +1260,8 @@
   }
 
   async function applyAndReconnect() {
-    await loadStocks();
+    saveFilters();
+    await loadStocks(true);
     connectWebSocket();
   }
 
@@ -1064,7 +1337,51 @@
     applyAndReconnect();
   });
 
+  if (msBtn && msPanel) {
+    msBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      msPanel.classList.toggle("hidden");
+      if (!msPanel.classList.contains("hidden") && msSearch) msSearch.focus();
+    });
+    document.addEventListener("click", (e) => {
+      if (!msPanel.classList.contains("hidden") && !msPanel.contains(e.target) && e.target !== msBtn) {
+        msPanel.classList.add("hidden");
+      }
+    });
+  }
+  if (msSearch) {
+    msSearch.addEventListener("input", renderMultiSelectList);
+  }
+  if (msSelectAll) {
+    msSelectAll.addEventListener("click", () => {
+      const q = (msSearch ? msSearch.value : "").trim().toUpperCase();
+      const targets = q ? allAvailableSymbols.filter((s) => s.includes(q)) : allAvailableSymbols;
+      for (const s of targets) selectedSymbolsSet.add(s);
+      syncMultiSelectButton();
+      renderMultiSelectList();
+      syncStockLockState();
+      currentPage = 1;
+      applyAndReconnect();
+    });
+  }
+  if (msClear) {
+    msClear.addEventListener("click", () => {
+      selectedSymbolsSet.clear();
+      syncMultiSelectButton();
+      renderMultiSelectList();
+      syncStockLockState();
+      currentPage = 1;
+      applyAndReconnect();
+    });
+  }
+
   stockSelect.addEventListener("change", () => {
+    selectedSymbolsSet.clear();
+    if (stockSelect.value && stockSelect.value !== "ALL") {
+      selectedSymbolsSet.add(stockSelect.value);
+    }
+    syncMultiSelectButton();
+    renderMultiSelectList();
     currentPage = 1;
     syncStockLockState();
     applyAndReconnect();
@@ -1120,6 +1437,7 @@
     spotInput,
     targetInput,
     defaultMoveInput,
+    indexMoveInput,
     extraMoveInput,
     maxStrikeInput,
     maxCostInput,
@@ -1321,6 +1639,7 @@
       if (wl && wl.starred_keys) starredKeys = new Set(wl.starred_keys);
     })
     .catch(() => {});
+  restoreFilters();
   loadStocks().then(() => {
     if (initialAuthBanner) {
       showAlert(initialAuthBanner.msg, initialAuthBanner.kind);

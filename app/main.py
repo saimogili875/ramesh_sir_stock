@@ -318,11 +318,18 @@ async def poll_stocks_once(db: Session) -> None:
                 if spot is None or spot <= 0:
                     continue
                 symbol_spots[sym] = spot
-                strikes = entry.strikes_by_expiry.get(target_expiry, [])
+                sym_expiry = target_expiry
+                if sym_expiry not in entry.strikes_by_expiry:
+                    today_ist_str = datetime.now(IST).strftime("%Y-%m-%d")
+                    sym_expiry = next(
+                        (e for e in sorted(entry.strikes_by_expiry) if e >= today_ist_str),
+                        target_expiry,
+                    )
+                strikes = entry.strikes_by_expiry.get(sym_expiry, [])
                 chosen_strikes = set(
                     select_strikes_around_spot(strikes, spot, window=settings.stock_atm_window)
                 )
-                for c in entry.contracts_by_expiry.get(target_expiry, []):
+                for c in entry.contracts_by_expiry.get(sym_expiry, []):
                     if c.strike in chosen_strikes:
                         contracts_to_fetch.append(c)
 
@@ -992,6 +999,7 @@ def dashboard_page(request: Request):
             "default_be_min": settings.be_min_pct,
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
+            "default_index_move_pct": settings.index_default_move_pct,
             "default_extra_move_pct": settings.extra_move_pct,
             "default_sell_scenario": settings.sell_scenario,
             "market_open": is_market_open(),
@@ -1438,6 +1446,7 @@ def stocks_page(request: Request):
             "default_be_max": settings.be_max_pct,
             "default_roi_min": settings.roi_min_pct,
             "default_move_pct": settings.default_move_pct,
+            "default_index_move_pct": settings.index_default_move_pct,
             "default_extra_move_pct": settings.extra_move_pct,
             "default_sell_scenario": settings.sell_scenario,
             "default_min_ltp": settings.min_ltp,
@@ -2245,6 +2254,30 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
     return count
 
 
+def _compute_best_kpis(
+    rows: list[StockOptionRowComputed],
+) -> tuple[Optional[float], Optional[str], Optional[float], Optional[str]]:
+    """Compute server-wide Best ROI and Best Net Profit across all matching rows."""
+    best_roi_pct: Optional[float] = None
+    best_roi_label: Optional[str] = None
+    best_net_profit: Optional[float] = None
+    best_net_profit_label: Optional[str] = None
+
+    for row in rows:
+        strike_str = str(int(row.strike)) if row.strike == int(row.strike) else str(row.strike)
+        label = f"{row.symbol} {strike_str} {row.option_type}"
+        roi_val = row.net_roi_pct if row.net_roi_pct is not None else row.roi_pct
+        if roi_val is not None and (best_roi_pct is None or roi_val > best_roi_pct):
+            best_roi_pct = roi_val
+            best_roi_label = label
+        prof_val = row.net_profit if row.net_profit is not None else row.profit_at_target
+        if prof_val is not None and (best_net_profit is None or prof_val > best_net_profit):
+            best_net_profit = prof_val
+            best_net_profit_label = label
+
+    return best_roi_pct, best_roi_label, best_net_profit, best_net_profit_label
+
+
 def _build_stock_options_response(
     db: Session,
     symbol: Optional[str] = None,
@@ -2252,6 +2285,7 @@ def _build_stock_options_response(
     target_price: Optional[float] = None,
     spot_override: Optional[float] = None,
     default_move_pct: float = settings.default_move_pct,
+    index_default_move_pct: float = settings.index_default_move_pct,
     target_mode: str = "fixed",
     extra_move_pct: float = settings.extra_move_pct,
     be_min: float = settings.be_min_pct,
@@ -2298,34 +2332,52 @@ def _build_stock_options_response(
     selected_symbol = symbol.strip().upper() if symbol and symbol.strip() else None
     if selected_symbol == "ALL":
         selected_symbol = None
-    if selected_symbol:
-        stock_poller.selected_symbols = {selected_symbol}
+    selected_symbols_list = (
+        [s.strip().upper() for s in selected_symbol.split(",") if s.strip()]
+        if selected_symbol
+        else []
+    )
+    if selected_symbols_list:
+        stock_poller.selected_symbols = set(selected_symbols_list)
 
-    exp_query = select(StockOptionRow.expiry).distinct().order_by(StockOptionRow.expiry)
-    if selected_symbol:
-        exp_query = exp_query.where(StockOptionRow.symbol == selected_symbol)
-    db_expiries = list(db.execute(exp_query).scalars())
-    expiries = sorted(set(db_expiries) | set(stock_poller.universe.expiries))
+    today_ist_str = datetime.now(IST).date().isoformat()
+    expiries_by_symbol: dict[str, list[str]] = {}
+    lookup_syms = selected_symbols_list if selected_symbols_list else sorted(stock_poller.universe.stocks.keys())
+    for sym in lookup_syms:
+        entry = stock_poller.universe.stocks.get(sym)
+        if entry is None:
+            continue
+        valid_exps = sorted(e for e in entry.contracts_by_expiry.keys() if e >= today_ist_str)
+        if valid_exps:
+            expiries_by_symbol[sym] = valid_exps
+
+    expiries = sorted({e for exps in expiries_by_symbol.values() for e in exps})
 
     if expiry and expiry.strip().upper() == "ALL":
         selected_expiry = None
-    elif expiry and expiry in expiries:
+    elif expiry and expiry >= today_ist_str and expiry in expiries:
         selected_expiry = expiry
-    elif stock_poller.universe.nearest_expiry and stock_poller.universe.nearest_expiry in (db_expiries or expiries):
+    elif len(selected_symbols_list) == 1 and selected_symbols_list[0] in expiries_by_symbol:
+        selected_expiry = expiries_by_symbol[selected_symbols_list[0]][0]
+    elif (
+        stock_poller.universe.nearest_expiry
+        and stock_poller.universe.nearest_expiry >= today_ist_str
+        and stock_poller.universe.nearest_expiry in expiries
+    ):
         selected_expiry = stock_poller.universe.nearest_expiry
-    elif db_expiries:
-        selected_expiry = db_expiries[0]
     else:
         selected_expiry = expiries[0] if expiries else None
 
     if selected_expiry:
         stock_poller.active_expiry = selected_expiry
 
-    query = select(StockOptionRow).order_by(
+    query = select(StockOptionRow).where(StockOptionRow.expiry >= today_ist_str).order_by(
         StockOptionRow.symbol, StockOptionRow.expiry, StockOptionRow.strike, StockOptionRow.option_type
     )
-    if selected_symbol:
-        query = query.where(StockOptionRow.symbol == selected_symbol)
+    if len(selected_symbols_list) == 1:
+        query = query.where(StockOptionRow.symbol == selected_symbols_list[0])
+    elif len(selected_symbols_list) > 1:
+        query = query.where(StockOptionRow.symbol.in_(selected_symbols_list))
     if selected_expiry:
         query = query.where(StockOptionRow.expiry == selected_expiry)
     rows_db = list(db.execute(query).scalars())
@@ -2365,17 +2417,15 @@ def _build_stock_options_response(
                 stale_hidden_count += 1
                 continue
 
-        row_cost = (r.ltp * r.lot_size) if (r.ltp is not None and r.lot_size is not None and r.lot_size > 0) else None
-        if max_cost is not None and (row_cost is None or row_cost > max_cost):
-            continue
-
-        effective_spot = spot_override if (selected_symbol and spot_override is not None) else r.spot_price
-        move_pct_used = default_move_pct
+        is_single_symbol = len(selected_symbols_list) == 1
+        effective_spot = spot_override if (is_single_symbol and spot_override is not None) else r.spot_price
+        is_index = r.symbol in {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
+        move_pct_used = index_default_move_pct if is_index else default_move_pct
         if norm_move_source == "historical" and hist_map.get(r.symbol) is not None:
             move_pct_used = float(hist_map[r.symbol])  # type: ignore[arg-type]
 
         row_be = break_even(r.option_type, r.strike, r.ltp) if r.ltp is not None else None
-        if selected_symbol and target_price is not None:
+        if is_single_symbol and target_price is not None:
             row_target: Optional[float] = round(target_price, 2)
         elif effective_spot is not None:
             if norm_side == "SELL" and norm_scenario == "flat":
@@ -2401,6 +2451,8 @@ def _build_stock_options_response(
         net_roi_val: Optional[float] = None
 
         if r.lot_size is None or r.lot_size <= 0:
+            if max_cost is not None:
+                continue
             be_val = None
             b_pct = None
             roi_val = None
@@ -2410,6 +2462,8 @@ def _build_stock_options_response(
         else:
             raw_span = margins_map.get(r.instrument_key) if r.instrument_key else None
             margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size, span_margin=raw_span)
+            if max_cost is not None and (margin is None or margin > max_cost):
+                continue
             if norm_side == "BUY":
                 margin_source = "premium" if margin is not None else "unavailable"
             else:
@@ -2452,19 +2506,25 @@ def _build_stock_options_response(
                 if est_charges_val is not None:
                     if norm_side == "BUY":
                         total_cost_charges = round(premium_amount + est_charges_val, 2)
+                    net_roi_raw: Optional[float] = None
                     if profit_val is not None:
-                        net_profit_val = round(profit_val - est_charges_val, 2)
+                        net_profit_raw = profit_val - est_charges_val
+                        net_profit_val = round(net_profit_raw, 2)
                         if margin is not None and margin > 0:
-                            net_roi_val = round(net_profit_val / margin * 100.0, 2)
+                            net_roi_raw = net_profit_raw / margin * 100.0
+                            net_roi_val = round(net_roi_raw, 2)
+            else:
+                net_roi_raw = None
 
             if is_price_suspect(r.option_type, r.strike, r.ltp, effective_spot):
                 price_quality = "SUSPECT"
                 cls = "NO DATA"
                 no_data_reason = "price below intrinsic (stale or mismatched)"
             else:
+                classify_roi = net_roi_raw if (include_charges and net_roi_raw is not None) else roi_raw
                 cls = classify_option(
                     b_pct_raw,
-                    roi_raw,
+                    classify_roi,
                     be_min=be_min,
                     roi_min=roi_min,
                     side=norm_side,
@@ -2498,6 +2558,9 @@ def _build_stock_options_response(
             else r.updated_at.astimezone(timezone.utc)
         )
         age_sec = round(max(0.0, (now_utc - updated_utc).total_seconds()), 1)
+        today_ist = datetime.now(IST).date()
+        age_limit_sec = (stale_minutes * 60) if stale_minutes > 0 else (15 * 60)
+        is_old_flag = (updated_utc.astimezone(IST).date() < today_ist) or (age_sec > age_limit_sec)
 
         counts[cls] = counts.get(cls, 0) + 1
         computed_rows.append(
@@ -2538,6 +2601,9 @@ def _build_stock_options_response(
                 no_data_reason=no_data_reason,
                 target_used=row_target,
                 price_age_seconds=age_sec,
+                is_old=is_old_flag,
+                is_index=is_index,
+                settlement_type="cash" if is_index else "physical",
                 instrument_key=r.instrument_key,
             )
         )
@@ -2562,6 +2628,11 @@ def _build_stock_options_response(
         computed_rows.sort(
             key=lambda row: (
                 _CLASSIFICATION_RANK.get(row.classification, 3),
+                -(
+                    row.net_roi_pct
+                    if row.net_roi_pct is not None
+                    else (row.roi_pct if row.roi_pct is not None else -1e9)
+                ),
                 row.symbol,
                 row.expiry,
                 row.strike,
@@ -2574,6 +2645,7 @@ def _build_stock_options_response(
         if "ALL" not in allowed and allowed:
             computed_rows = [row for row in computed_rows if row.classification in allowed]
 
+    best_roi_pct, best_roi_label, best_net_profit, best_net_profit_label = _compute_best_kpis(computed_rows)
     total_rows = len(computed_rows)
     safe_page_size = max(1, min(page_size, 200))
     safe_page = max(1, page)
@@ -2616,9 +2688,14 @@ def _build_stock_options_response(
         symbols=symbols,
         selected_expiry=selected_expiry,
         expiries=expiries,
+        expiries_by_symbol=expiries_by_symbol,
         target_price=target_price if selected_symbol else None,
         total_matching=total_matching,
         total_rows=total_rows,
+        best_roi_pct=best_roi_pct,
+        best_roi_label=best_roi_label,
+        best_net_profit=best_net_profit,
+        best_net_profit_label=best_net_profit_label,
         stale_hidden_count=stale_hidden_count,
         page=safe_page,
         page_size=safe_page_size,
@@ -2710,6 +2787,7 @@ async def _build_stock_historical_response(
     target_price: Optional[float] = None,
     spot_override: Optional[float] = None,
     default_move_pct: float = settings.default_move_pct,
+    index_default_move_pct: float = settings.index_default_move_pct,
     target_mode: str = "fixed",
     extra_move_pct: float = settings.extra_move_pct,
     be_min: float = settings.be_min_pct,
@@ -2857,10 +2935,10 @@ async def _build_stock_historical_response(
 
         if p_close is not None and p_close < min_ltp:
             continue
-        if max_cost is not None and p_close is not None and (p_close * eff_lot_size) > max_cost:
-            continue
 
         if p_close is None or b.volume is None or b.volume <= 0 or eff_spot is None:
+            if max_cost is not None:
+                continue
             computed_rows.append(
                 StockOptionRowComputed(
                     id=b.id,
@@ -2889,14 +2967,19 @@ async def _build_stock_historical_response(
         be_pct_raw = be_move_pct(b.option_type, be, eff_spot)
         be_pct_disp = round(be_pct_raw, 2) if be_pct_raw is not None else None
 
+        eff_move = (
+            index_default_move_pct
+            if b.symbol in {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
+            else default_move_pct
+        )
         if norm_symbol and target_price is not None:
             row_target = target_price
         elif norm_side == "SELL":
             if norm_sell_scenario == "adverse":
                 row_target = (
-                    eff_spot * (1.0 + default_move_pct / 100.0)
+                    eff_spot * (1.0 + eff_move / 100.0)
                     if b.option_type == "CE"
-                    else eff_spot * (1.0 - default_move_pct / 100.0)
+                    else eff_spot * (1.0 - eff_move / 100.0)
                 )
             else:
                 row_target = eff_spot
@@ -2904,9 +2987,9 @@ async def _build_stock_historical_response(
             row_target = beyond_be_target(b.option_type, be, eff_spot, extra_move_pct)
         else:
             row_target = (
-                eff_spot * (1.0 + default_move_pct / 100.0)
+                eff_spot * (1.0 + eff_move / 100.0)
                 if b.option_type == "CE"
-                else eff_spot * (1.0 - default_move_pct / 100.0)
+                else eff_spot * (1.0 - eff_move / 100.0)
             )
 
         saved_margin_info = margin_map.get((b.symbol, b.expiry, b.strike, b.option_type))
@@ -2918,6 +3001,8 @@ async def _build_stock_historical_response(
         )
 
         if norm_side == "SELL" and saved_margin is None:
+            if max_cost is not None:
+                continue
             computed_rows.append(
                 StockOptionRowComputed(
                     id=b.id,
@@ -2960,6 +3045,8 @@ async def _build_stock_historical_response(
             eff_lot_size,
             span_margin=saved_margin if norm_side == "SELL" else None,
         )
+        if max_cost is not None and (margin_val is None or margin_val > max_cost):
+            continue
         roi_raw = metrics["roi_pct_raw"]
         profit_val = metrics["profit"]
         val_at_target = metrics["value_at_target"]
@@ -2968,6 +3055,7 @@ async def _build_stock_historical_response(
         total_cost = None
         net_prof = None
         net_roi = None
+        net_roi_raw = None
         if include_charges and margin_val and margin_val > 0:
             est_ch = estimate_roundtrip_charges(
                 entry_amount=p_close * eff_lot_size,
@@ -2976,12 +3064,15 @@ async def _build_stock_historical_response(
                 rate_pct=settings.charges_rate_pct,
             )
             total_cost = round(p_close * eff_lot_size + est_ch, 2) if norm_side == "BUY" else margin_val
-            net_prof = round(profit_val - est_ch, 2)
-            net_roi = round(net_prof / margin_val * 100.0, 2)
+            net_prof_raw = profit_val - est_ch
+            net_prof = round(net_prof_raw, 2)
+            net_roi_raw = net_prof_raw / margin_val * 100.0
+            net_roi = round(net_roi_raw, 2)
 
+        classify_roi = net_roi_raw if (include_charges and net_roi_raw is not None) else roi_raw
         cls_label = classify_option(
             be_pct=be_pct_raw,
-            roi_pct=roi_raw,
+            roi_pct=classify_roi,
             be_min=be_min,
             roi_min=roi_min,
             side=norm_side,
@@ -3033,8 +3124,20 @@ async def _build_stock_historical_response(
     elif sort == "be_pct":
         computed_rows.sort(key=lambda r: (-(r.be_pct if r.be_pct is not None else -1e9), r.symbol, r.strike))
     else:
-        computed_rows.sort(key=lambda r: (cls_rank.get(r.classification, 9), -(r.roi_pct if r.roi_pct is not None else -1e9), r.symbol, r.strike))
+        computed_rows.sort(
+            key=lambda r: (
+                cls_rank.get(r.classification, 9),
+                -(
+                    r.net_roi_pct
+                    if r.net_roi_pct is not None
+                    else (r.roi_pct if r.roi_pct is not None else -1e9)
+                ),
+                r.symbol,
+                r.strike,
+            )
+        )
 
+    best_roi_pct, best_roi_label, best_net_profit, best_net_profit_label = _compute_best_kpis(computed_rows)
     total_rows = len(computed_rows)
     safe_ps = max(1, min(page_size, 200))
     total_pages = max(1, math.ceil(total_rows / safe_ps))
@@ -3061,6 +3164,10 @@ async def _build_stock_historical_response(
         target_price=target_price if norm_symbol else None,
         total_matching=total_matching,
         total_rows=total_rows,
+        best_roi_pct=best_roi_pct,
+        best_roi_label=best_roi_label,
+        best_net_profit=best_net_profit,
+        best_net_profit_label=best_net_profit_label,
         page=safe_page,
         page_size=safe_ps,
         stocks_loaded=len({r.symbol for r in computed_rows}),
@@ -3096,6 +3203,7 @@ async def _build_stock_options_response_with_margins(
     target_price: Optional[float] = None,
     spot_override: Optional[float] = None,
     default_move_pct: float = settings.default_move_pct,
+    index_default_move_pct: float = settings.index_default_move_pct,
     target_mode: str = "fixed",
     extra_move_pct: float = settings.extra_move_pct,
     be_min: float = settings.be_min_pct,
@@ -3127,6 +3235,7 @@ async def _build_stock_options_response_with_margins(
             target_price=target_price,
             spot_override=spot_override,
             default_move_pct=default_move_pct,
+            index_default_move_pct=index_default_move_pct,
             target_mode=target_mode,
             extra_move_pct=extra_move_pct,
             be_min=be_min,
@@ -3167,6 +3276,7 @@ async def _build_stock_options_response_with_margins(
             target_price=target_price,
             spot_override=spot_override,
             default_move_pct=default_move_pct,
+            index_default_move_pct=index_default_move_pct,
             target_mode=target_mode,
             extra_move_pct=extra_move_pct,
             be_min=be_min,
@@ -3174,7 +3284,7 @@ async def _build_stock_options_response_with_margins(
             roi_min=roi_min,
             option_type=option_type,
             max_strike=max_strike,
-            max_cost=max_cost,
+            max_cost=None if norm_side == "SELL" else max_cost,
             min_ltp=min_ltp,
             min_oi=min_oi,
             stale_minutes=stale_minutes,
@@ -3285,6 +3395,7 @@ async def _build_stock_options_response_with_margins(
         target_price=target_price,
         spot_override=spot_override,
         default_move_pct=default_move_pct,
+        index_default_move_pct=index_default_move_pct,
         target_mode=target_mode,
         extra_move_pct=extra_move_pct,
         be_min=be_min,
@@ -3321,6 +3432,7 @@ async def get_stock_options(
     target_price: Optional[float] = Query(default=None, gt=0),
     spot_price: Optional[float] = Query(default=None, gt=0),
     default_move_pct: float = Query(default=settings.default_move_pct, ge=0),
+    index_default_move_pct: float = Query(default=settings.index_default_move_pct, ge=0),
     target_mode: str = Query(default="fixed"),
     extra_move_pct: float = Query(default=settings.extra_move_pct, ge=0),
     be_min: float = Query(default=settings.be_min_pct, ge=0),
@@ -3351,6 +3463,7 @@ async def get_stock_options(
         target_price=target_price,
         spot_override=spot_price,
         default_move_pct=default_move_pct,
+        index_default_move_pct=index_default_move_pct,
         target_mode=target_mode,
         extra_move_pct=extra_move_pct,
         be_min=be_min,
@@ -3456,6 +3569,7 @@ async def ws_stocks(
     target_price: Optional[float] = Query(default=None),
     spot_price: Optional[float] = Query(default=None),
     default_move_pct: float = Query(default=settings.default_move_pct),
+    index_default_move_pct: float = Query(default=settings.index_default_move_pct),
     target_mode: str = Query(default="fixed"),
     extra_move_pct: float = Query(default=settings.extra_move_pct),
     be_min: float = Query(default=settings.be_min_pct),
@@ -3496,6 +3610,7 @@ async def ws_stocks(
                 target_price=target_price,
                 spot_override=spot_price,
                 default_move_pct=default_move_pct,
+                index_default_move_pct=index_default_move_pct,
                 target_mode=target_mode,
                 extra_move_pct=extra_move_pct,
                 be_min=be_min,

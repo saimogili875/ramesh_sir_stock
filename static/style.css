@@ -1281,6 +1281,14 @@ body.stocks-body .option-table tr.cls-qualified:hover {
   animation: cellFlash 0.9s ease-out;
 }
 
+.tbody-fade {
+  transition: opacity 200ms ease;
+}
+
+.tbody-fading {
+  opacity: 0.45;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .login-stage,
   .login-scene,
@@ -1290,7 +1298,8 @@ body.stocks-body .option-table tr.cls-qualified:hover {
     animation: none;
   }
   .login-submit,
-  .login-fields input {
+  .login-fields input,
+  .tbody-fade {
     transition: none;
   }
   .login-submit:hover {
@@ -1321,3 +1330,116 @@ body.stocks-body .option-table tr.cls-qualified:hover {
 }
 
 
+
+/* Stage 5: Multi-select dropdown & Advanced settings */
+.ms-dropdown {
+  position: relative;
+}
+
+.ms-trigger {
+  width: 100%;
+  min-width: 180px;
+  text-align: left;
+  background: #07090e;
+  color: var(--text);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  padding: 0.5rem 0.7rem;
+  font-size: 0.88rem;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ms-trigger::after {
+  content: "▾";
+  color: var(--muted);
+  margin-left: 0.5rem;
+}
+
+.ms-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  width: 280px;
+  max-width: 90vw;
+  background: #0e121b;
+  border: 1px solid #2b3242;
+  border-radius: 12px;
+  padding: 0.65rem;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+}
+
+.ms-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 0.5rem;
+}
+
+.ms-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.ms-actions .btn {
+  flex: 1;
+}
+
+.ms-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.ms-group-label {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  padding: 0.35rem 0.25rem 0.15rem;
+}
+
+.ms-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.3rem 0.4rem;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.ms-item:hover {
+  background: rgba(59, 130, 246, 0.12);
+}
+
+.advanced-details {
+  margin-top: 0.85rem;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 0.65rem;
+}
+
+.advanced-details summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+
+.advanced-details[open] summary {
+  color: var(--text);
+  margin-bottom: 0.75rem;
+}
+
+.advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.85rem;
+  align-items: end;
+}
