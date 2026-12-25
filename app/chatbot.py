@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import hmac
 import json
@@ -13,22 +14,60 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.alerts import serialize_alerts_payload, upsert_alert_rule
+from app.calc import (
+    be_move_pct,
+    break_even,
+    classify_option,
+    compute_option_metrics,
+    estimate_roundtrip_charges,
+    is_price_suspect,
+    margin_required,
+)
 from app.config import settings
 from app.investments import serialize_investments_payload
-from app.models import Investment, PendingChatAction, ProcessedWebhookMessage, WatchlistItem
+from app.market_hours import IST, is_market_open, market_status_label
+from app.models import (
+    Investment,
+    PendingChatAction,
+    ProcessedWebhookMessage,
+    StockOptionRow,
+    WatchlistItem,
+)
 from app.watchlist import serialize_watchlist_payload
 
 logger = logging.getLogger(__name__)
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 SYSTEM_PROMPT = (
-    "You are a concise personal assistant for A.G Quant Trading's Indian F&O options record-keeping dashboard. "
-    "Records and alerts only: NEVER give buy/sell advice, NEVER recommend trades, and NEVER place orders. "
-    "ALWAYS call tools to read investments, P/L, watchlist, or alerts, and quote ONLY numbers returned by tools. "
+    "You are a concise personal assistant for A.G Quant Trading's Indian F&O options dashboard "
+    "(covering /stocks screener, /investments, watchlists, alerts, and /settings). "
+    "Records and screener data only: NEVER give buy/sell advice, NEVER recommend trades, and NEVER place orders. "
+    "ALWAYS call tools to read dashboard screener rows, market status, investments, P/L, watchlist, or alerts, "
+    "and quote ONLY numbers returned by tools. "
     "If the user asks to add or change an alert rule, call propose_alert_rule and ask them to reply YES to confirm."
 )
 
 GROQ_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_dashboard_summary",
+            "description": (
+                "Get live/saved /stocks dashboard summary: market status, qualified count, best ROI, "
+                "best net profit, and top matching stock/index option contracts (optionally filtered by symbol, side, or CE/PE)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "Optional stock or index symbol e.g. INFY, NIFTY"},
+                    "side": {"type": "string", "enum": ["BUY", "SELL"]},
+                    "option_type": {"type": "string", "enum": ["ALL", "CE", "PE"]},
+                    "limit": {"type": "integer", "description": "Max rows to return (default 8, max 20)"},
+                },
+                "required": [],
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -119,7 +158,150 @@ def mark_webhook_message_processed(db: Session, message_id: str) -> bool:
     return True
 
 
+def _get_dashboard_summary(
+    db: Session,
+    *,
+    symbol: Optional[str] = None,
+    side: str = "BUY",
+    option_type: str = "ALL",
+    limit: int = 8,
+) -> dict[str, Any]:
+    norm_side = side.strip().upper() if side and side.strip().upper() in ("BUY", "SELL") else "BUY"
+    norm_type = option_type.strip().upper() if option_type and option_type.strip().upper() in ("CE", "PE") else "ALL"
+    norm_sym = symbol.strip().upper() if symbol and symbol.strip() and symbol.strip().upper() != "ALL" else None
+    safe_limit = max(1, min(int(limit or 8), 20))
+    today_ist = datetime.now(IST).date().isoformat()
+
+    q = select(StockOptionRow).where(StockOptionRow.expiry >= today_ist)
+    if norm_sym:
+        q = q.where(StockOptionRow.symbol == norm_sym)
+    if norm_type != "ALL":
+        q = q.where(StockOptionRow.option_type == norm_type)
+    rows_db = list(db.execute(q).scalars())
+
+    index_syms = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
+    computed: list[dict[str, Any]] = []
+    qualified_count = 0
+    best_roi_pct: Optional[float] = None
+    best_roi_label: Optional[str] = None
+    best_net_profit: Optional[float] = None
+    best_net_profit_label: Optional[str] = None
+
+    for r in rows_db:
+        if r.ltp is None or r.spot_price is None or not r.lot_size or r.lot_size <= 0:
+            continue
+        if r.ltp < settings.min_ltp:
+            continue
+        if is_price_suspect(r.option_type, r.strike, r.ltp, r.spot_price):
+            continue
+        move_pct = settings.index_default_move_pct if r.symbol in index_syms else settings.default_move_pct
+        if norm_side == "SELL":
+            target = r.spot_price
+        else:
+            factor = 1.0 + move_pct / 100.0 if r.option_type == "CE" else 1.0 - move_pct / 100.0
+            target = round(r.spot_price * factor, 2)
+        margin = margin_required(norm_side, r.ltp, lot_size=r.lot_size, span_margin=None)
+        metrics = compute_option_metrics(
+            option_type=r.option_type,
+            strike=r.strike,
+            ltp=r.ltp,
+            nifty_spot=r.spot_price,
+            target_nifty=target,
+            lot_size=r.lot_size,
+            side=norm_side,
+            span_margin=None,
+        )
+        be_val = metrics["break_even"]
+        b_pct_raw = be_move_pct(r.option_type, be_val, r.spot_price)
+        profit_val = metrics["profit"]
+        roi_raw = metrics["roi_pct_raw"]
+        net_profit_val = None
+        net_roi_val = None
+        net_roi_raw = None
+        if profit_val is not None and margin is not None and margin > 0:
+            exit_amt = (metrics["value_at_target"] or 0.0) * r.lot_size
+            charges = estimate_roundtrip_charges(
+                r.ltp * r.lot_size,
+                exit_amt,
+                brokerage_per_order=settings.charges_brokerage_per_order,
+                rate_pct=settings.charges_rate_pct,
+            )
+            net_prof_raw = profit_val - charges
+            net_profit_val = round(net_prof_raw, 2)
+            net_roi_raw = net_prof_raw / margin * 100.0
+            net_roi_val = round(net_roi_raw, 2)
+
+        cls = classify_option(
+            b_pct_raw,
+            net_roi_raw if net_roi_raw is not None else roi_raw,
+            be_min=settings.be_min_pct,
+            roi_min=settings.roi_min_pct,
+            side=norm_side,
+            margin=margin,
+            be_max=settings.be_max_pct,
+        )
+        if cls == "QUALIFIED":
+            qualified_count += 1
+        eff_roi = net_roi_val if net_roi_val is not None else metrics["roi_pct"]
+        eff_prof = net_profit_val if net_profit_val is not None else profit_val
+        label = f"{r.symbol} {int(r.strike) if r.strike == int(r.strike) else r.strike} {r.option_type}"
+        if eff_roi is not None and (best_roi_pct is None or eff_roi > best_roi_pct):
+            best_roi_pct = eff_roi
+            best_roi_label = label
+        if eff_prof is not None and (best_net_profit is None or eff_prof > best_net_profit):
+            best_net_profit = eff_prof
+            best_net_profit_label = label
+
+        computed.append(
+            {
+                "symbol": r.symbol,
+                "expiry": r.expiry,
+                "spot": r.spot_price,
+                "strike": r.strike,
+                "option_type": r.option_type,
+                "ltp": r.ltp,
+                "be": be_val,
+                "be_pct": round(b_pct_raw, 2) if b_pct_raw is not None else None,
+                "net_roi_pct": eff_roi,
+                "net_profit": eff_prof,
+                "cost_or_margin": margin,
+                "classification": cls,
+                "settlement": "cash" if r.symbol in index_syms else "physical",
+            }
+        )
+
+    rank_map = {"QUALIFIED": 0, "PARTIAL": 1, "REJECTED": 2, "NO DATA": 3}
+    computed.sort(
+        key=lambda x: (
+            rank_map.get(x["classification"], 9),
+            -(x["net_roi_pct"] if x["net_roi_pct"] is not None else -1e9),
+            x["symbol"],
+            x["strike"],
+        )
+    )
+    return {
+        "market_open": is_market_open(),
+        "market_label": market_status_label(),
+        "side": norm_side,
+        "total_contracts": len(computed),
+        "qualified_count": qualified_count,
+        "best_roi_pct": best_roi_pct,
+        "best_roi_label": best_roi_label,
+        "best_net_profit": best_net_profit,
+        "best_net_profit_label": best_net_profit_label,
+        "top_rows": computed[:safe_limit],
+    }
+
+
 def _execute_tool(db: Session, channel_key: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "get_dashboard_summary":
+        return _get_dashboard_summary(
+            db,
+            symbol=args.get("symbol"),
+            side=args.get("side") or "BUY",
+            option_type=args.get("option_type") or "ALL",
+            limit=args.get("limit") or 8,
+        )
     if name == "get_investments_summary":
         data = serialize_investments_payload(db)
         return {"investments": data["investments"]}
