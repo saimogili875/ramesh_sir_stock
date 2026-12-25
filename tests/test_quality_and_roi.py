@@ -211,7 +211,7 @@ def test_playwright_buy_labels_and_delayed_badge(monkeypatch):
             page.reload(wait_until="networkidle")
             assert "hidden" in (page.locator("#stock-delayed-badge").get_attribute("class") or "")
 
-            assert "F&O Stocks" in page.locator(".brand-title").text_content()
+            assert "STOCK" in page.locator(".brand-wordmark").text_content()
             assert "ROI % @ target" in page.locator("#stock-th-roi").text_content()
             assert "Cost (premium x lot)" in page.locator("#stock-th-margin").text_content()
             assert "Spot" in page.locator("table.option-table thead").text_content()

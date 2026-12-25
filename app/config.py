@@ -63,5 +63,14 @@ class Settings:
     )
     upstox_analytics_token: str = os.getenv("UPSTOX_ANALYTICS_TOKEN", "")
 
+    waha_url: str = os.getenv("WAHA_URL", "http://127.0.0.1:3000")
+    waha_api_key: str = os.getenv("WAHA_API_KEY", "")
+    waha_session: str = os.getenv("WAHA_SESSION", "default")
+    waha_hmac_key: str = os.getenv("WAHA_HMAC_KEY", "")
+    whatsapp_owner: str = os.getenv("WHATSAPP_OWNER", "")
+
+    groq_api_key: str = os.getenv("GROQ_API_KEY", "")
+    groq_model: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
 
 settings = Settings()

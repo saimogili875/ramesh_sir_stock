@@ -4,6 +4,8 @@
   const searchInput = document.getElementById("stock-search-input");
   const stockSelect = document.getElementById("stock-select");
   const expirySelect = document.getElementById("stock-expiry-select");
+  const dataDateSelect = document.getElementById("stock-data-date-select");
+  const dataDateBanner = document.getElementById("stock-data-date-banner");
   const spotInput = document.getElementById("stock-spot-input");
   const spotHint = document.getElementById("stock-spot-hint");
   const resetSpotLink = document.getElementById("stock-reset-spot");
@@ -81,10 +83,13 @@
   let debounceTimer = null;
   let lastSymbolsKey = "";
   let lastExpiriesKey = "";
+  let lastDataDatesKey = "";
   let lastVisibleSentKey = "";
+  let histPollTimer = null;
+  let starredKeys = new Set();
 
   const savedRefresh = localStorage.getItem(REFRESH_STORAGE_KEY);
-  if (savedRefresh && ["1", "2", "5", "10"].includes(savedRefresh)) {
+  if (savedRefresh && ["1", "2", "5", "10", "15", "20", "30", "45", "60"].includes(savedRefresh)) {
     refreshSelect.value = savedRefresh;
   } else {
     refreshSelect.value = "10";
@@ -194,6 +199,9 @@
     }
     if (searchInput.value.trim()) params.set("search", searchInput.value.trim());
     if (expirySelect.value) params.set("expiry", expirySelect.value);
+    if (dataDateSelect && dataDateSelect.value && dataDateSelect.value !== "live") {
+      params.set("data_date", dataDateSelect.value);
+    }
     if (defaultMoveInput.value !== "") params.set("default_move_pct", defaultMoveInput.value);
     if (targetModeSelect) params.set("target_mode", targetModeSelect.value || "fixed");
     if (extraMoveInput && extraMoveInput.value !== "") params.set("extra_move_pct", extraMoveInput.value);
@@ -240,6 +248,30 @@
       stockSelect.appendChild(opt);
     }
     syncStockLockState();
+  }
+
+  function renderDataDates(dates, selected) {
+    if (!dataDateSelect) return;
+    const list = dates || [];
+    const curVal = selected && selected !== "live" ? selected : (dataDateSelect.value || "live");
+    const key = `${list.join(",")}|${curVal}`;
+    if (key === lastDataDatesKey) return;
+    lastDataDatesKey = key;
+
+    dataDateSelect.innerHTML = "";
+    const liveOpt = document.createElement("option");
+    liveOpt.value = "live";
+    liveOpt.textContent = "Live";
+    if (curVal === "live") liveOpt.selected = true;
+    dataDateSelect.appendChild(liveOpt);
+
+    for (const d of list) {
+      const opt = document.createElement("option");
+      opt.value = d;
+      opt.textContent = d;
+      if (d === curVal) opt.selected = true;
+      dataDateSelect.appendChild(opt);
+    }
   }
 
   function renderExpiries(expiries, selected) {
@@ -327,7 +359,7 @@
     const { rowClass, badgeClass } = classificationMeta(row.classification);
     if (tr.className !== rowClass) tr.className = rowClass;
 
-    while (tr.children.length < 14) {
+    while (tr.children.length < 15) {
       tr.appendChild(document.createElement("td"));
     }
     const cells = tr.children;
@@ -410,6 +442,12 @@
           thinTag.title = "ROI here comes almost entirely from the assumed move";
           cells[8].appendChild(thinTag);
         }
+        if (row.margin_fetched_at) {
+          const tsSub = document.createElement("div");
+          tsSub.className = "muted small-text";
+          tsSub.textContent = `Fetched ${row.margin_fetched_at}`;
+          cells[12].appendChild(tsSub);
+        }
       },
       allowFlash
     );
@@ -480,6 +518,12 @@
               : `lot ${fmtInt(row.lot_size)}`;
           cells[12].appendChild(lotSub);
         }
+        if (row.margin_fetched_at) {
+          const tsSub = document.createElement("div");
+          tsSub.className = "muted small-text";
+          tsSub.textContent = `Fetched ${row.margin_fetched_at}`;
+          cells[12].appendChild(tsSub);
+        }
       },
       allowFlash
     );
@@ -524,6 +568,46 @@
       },
       allowFlash
     );
+
+    // 14: Watchlist Star button
+    const starKey = `${row.symbol}|${row.expiry}|${row.strike}|${row.option_type}`;
+    const isStarred = starredKeys.has(starKey);
+    let starBtn = cells[14].querySelector("button.star-btn");
+    if (!starBtn) {
+      cells[14].textContent = "";
+      starBtn = document.createElement("button");
+      starBtn.type = "button";
+      starBtn.className = "star-btn";
+      cells[14].appendChild(starBtn);
+    }
+    starBtn.textContent = isStarred ? "★" : "☆";
+    starBtn.classList.toggle("active", isStarred);
+    starBtn.title = isStarred ? "Remove from Default Watchlist" : "Add to Default Watchlist";
+    starBtn.onclick = async () => {
+      try {
+        const resp = await fetch("/api/watchlist/star", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            watchlist_name: "Default",
+            item_type: "CONTRACT",
+            symbol: row.symbol,
+            expiry: row.expiry,
+            strike: row.strike,
+            option_type: row.option_type,
+          }),
+        });
+        if (resp.ok) {
+          const wl = await resp.json();
+          starredKeys = new Set(wl.starred_keys || []);
+          const nowStarred = starredKeys.has(starKey);
+          starBtn.textContent = nowStarred ? "★" : "☆";
+          starBtn.classList.toggle("active", nowStarred);
+        }
+      } catch {
+        // Ignore star toggle network error
+      }
+    };
   }
 
   function emptyStateDetail(data) {
@@ -632,7 +716,7 @@
       const tr = document.createElement("tr");
       tr.className = "skeleton-row";
       const td = document.createElement("td");
-      td.colSpan = 14;
+      td.colSpan = 15;
       const bar = document.createElement("span");
       bar.className = "skeleton-bar";
       td.appendChild(bar);
@@ -647,7 +731,7 @@
       tbody.innerHTML = "";
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 14;
+      td.colSpan = 15;
       td.className = "empty-cell";
       const detail = emptyStateDetail(data);
       const wrap = document.createElement("div");
@@ -748,13 +832,33 @@
 
     renderSymbols(data.symbols, data.selected_symbol);
     renderExpiries(data.expiries, data.selected_expiry);
+    renderDataDates(data.available_data_dates, data.data_date);
+
+    if (dataDateBanner) {
+      if (data.data_date && data.data_date !== "live") {
+        const lotNote = data.lot_size_note ? ` — ${data.lot_size_note}` : "";
+        dataDateBanner.textContent = `Historical data for ${data.data_date}${lotNote}`;
+        dataDateBanner.classList.remove("hidden");
+      } else {
+        dataDateBanner.classList.add("hidden");
+        dataDateBanner.textContent = "";
+      }
+    }
+
+    if (histPollTimer) {
+      clearTimeout(histPollTimer);
+      histPollTimer = null;
+    }
 
     const counts = data.counts || {};
     classSummary.textContent = `${counts.QUALIFIED || 0} Qualified / ${counts.PARTIAL || 0} Partial / ${counts.REJECTED || 0} Rejected / ${counts["NO DATA"] || 0} No data`;
 
     const shownTotal = data.total_rows ?? (data.rows || []).length;
     const totalMatching = data.total_matching ?? shownTotal;
-    if (data.margin_fetching && data.margin_total > 0) {
+    if (data.hist_job_running) {
+      shortlistLine.textContent = `Fetching historical data: ${data.hist_job_done || 0} of ${data.hist_job_total || 0} stocks...`;
+      histPollTimer = setTimeout(() => loadStocks(), 1200);
+    } else if (data.margin_fetching && data.margin_total > 0) {
       shortlistLine.textContent = `Fetching margin ${data.margin_fetched || 0} of ${data.margin_total}`;
     } else if (isSell && data.margin_reason) {
       shortlistLine.textContent = `${shownTotal} contracts shortlisted from ${totalMatching} (${data.margin_reason})`;
@@ -868,6 +972,7 @@
     try {
       ws = new WebSocket(url);
       ws.onmessage = (event) => {
+        if (dataDateSelect && dataDateSelect.value && dataDateSelect.value !== "live") return;
         try {
           applyPayload(JSON.parse(event.data));
         } catch {
@@ -969,6 +1074,13 @@
     currentPage = 1;
     applyAndReconnect();
   });
+
+  if (dataDateSelect) {
+    dataDateSelect.addEventListener("change", () => {
+      currentPage = 1;
+      loadStocks();
+    });
+  }
 
   resetSpotLink.addEventListener("click", (e) => {
     e.preventDefault();
@@ -1153,6 +1265,62 @@
   }
 
   syncStockLockState();
+  const chatToggleBtn = document.getElementById("stock-chat-toggle-btn");
+  const chatCloseBtn = document.getElementById("stock-chat-close-btn");
+  const chatPanel = document.getElementById("stock-chat-panel");
+  const chatLog = document.getElementById("stock-chat-log");
+  const chatForm = document.getElementById("stock-chat-form");
+  const chatInput = document.getElementById("stock-chat-input");
+  const chatSendBtn = document.getElementById("stock-chat-send-btn");
+
+  function appendChatMsg(text, who) {
+    if (!chatLog) return;
+    const div = document.createElement("div");
+    div.className = `chat-msg ${who === "user" ? "chat-user" : "chat-bot"}`;
+    div.textContent = text;
+    chatLog.appendChild(div);
+    chatLog.scrollTop = chatLog.scrollHeight;
+  }
+
+  if (chatToggleBtn && chatPanel) {
+    chatToggleBtn.addEventListener("click", () => {
+      chatPanel.classList.toggle("hidden");
+      if (!chatPanel.classList.contains("hidden") && chatInput) chatInput.focus();
+    });
+  }
+  if (chatCloseBtn && chatPanel) {
+    chatCloseBtn.addEventListener("click", () => chatPanel.classList.add("hidden"));
+  }
+  if (chatForm && chatInput) {
+    chatForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msg = chatInput.value.trim();
+      if (!msg) return;
+      appendChatMsg(msg, "user");
+      chatInput.value = "";
+      if (chatSendBtn) chatSendBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: msg }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        appendChatMsg(resp.ok ? (data.reply || "Done.") : (data.detail || "Chat error."), "bot");
+      } catch {
+        appendChatMsg("Network error.", "bot");
+      } finally {
+        if (chatSendBtn) chatSendBtn.disabled = false;
+      }
+    });
+  }
+
+  fetch("/api/watchlist")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((wl) => {
+      if (wl && wl.starred_keys) starredKeys = new Set(wl.starred_keys);
+    })
+    .catch(() => {});
   loadStocks().then(() => {
     if (initialAuthBanner) {
       showAlert(initialAuthBanner.msg, initialAuthBanner.kind);

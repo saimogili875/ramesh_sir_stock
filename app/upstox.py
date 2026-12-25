@@ -30,6 +30,7 @@ UPSTOX_MARGIN_URL = "https://api.upstox.com/v2/charges/margin"
 UPSTOX_LTP_URL = "https://api.upstox.com/v2/market-quote/ltp"
 UPSTOX_QUOTES_URL = "https://api.upstox.com/v2/market-quote/quotes"
 UPSTOX_HIST_CANDLE_URL = "https://api.upstox.com/v2/historical-candle"
+UPSTOX_HIST_CANDLE_V3_URL = "https://api.upstox.com/v3/historical-candle"
 
 _MONTHLY_MOVE_CACHE_TTL = 86400.0
 _MONTHLY_MOVE_CACHE: dict[str, tuple[float, Optional[float]]] = {}
@@ -509,6 +510,91 @@ async def fetch_typical_monthly_move(
     except Exception:
         _MONTHLY_MOVE_CACHE[instrument_key] = (now, None)
         return None
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_daily_candles(
+    access_token: str,
+    instrument_key: str,
+    from_date: str,
+    to_date: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, float]:
+    """Fetch daily close prices keyed by YYYY-MM-DD from Upstox historical candles."""
+    if not access_token or not instrument_key or from_date > to_date:
+        return {}
+
+    url = (
+        f"{UPSTOX_HIST_CANDLE_URL}/{quote(instrument_key, safe='')}"
+        f"/day/{to_date}/{from_date}"
+    )
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        record_upstox_call()
+        resp = await http.get(url, headers=headers)
+        if resp.status_code >= 400:
+            return {}
+        candles = (resp.json().get("data") or {}).get("candles") or []
+        closes: dict[str, float] = {}
+        for c in candles:
+            if isinstance(c, list) and len(c) >= 5 and c[0] is not None and c[4] is not None:
+                day_str = str(c[0])[:10]
+                closes[day_str] = float(c[4])
+        return closes
+    except Exception:
+        return {}
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
+async def fetch_daily_candles_v3(
+    access_token: str,
+    instrument_key: str,
+    from_date: str,
+    to_date: str,
+    client: Optional[httpx.AsyncClient] = None,
+) -> tuple[dict[str, tuple[float, int]], Optional[str]]:
+    """Fetch daily (close, volume) keyed by YYYY-MM-DD from Upstox Historical Candle V3."""
+    if not access_token or not instrument_key or from_date > to_date:
+        return {}, None
+
+    url = (
+        f"{UPSTOX_HIST_CANDLE_V3_URL}/{quote(instrument_key, safe='')}"
+        f"/days/1/{to_date}/{from_date}"
+    )
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {access_token}"}
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=10.0)
+    try:
+        record_upstox_call()
+        resp = await http.get(url, headers=headers)
+        if resp.status_code in (401, 429):
+            _handle_upstox_response(resp)
+        if resp.status_code == 403:
+            return {}, "Expired contracts need Upstox Plus"
+        if resp.status_code >= 400:
+            body_l = resp.text.lower()
+            if "plus" in body_l or "expired" in body_l:
+                return {}, "Expired contracts need Upstox Plus"
+            return {}, None
+        candles = (resp.json().get("data") or {}).get("candles") or []
+        bars: dict[str, tuple[float, int]] = {}
+        for c in candles:
+            if isinstance(c, list) and len(c) >= 5 and c[0] is not None and c[4] is not None:
+                day_str = str(c[0])[:10]
+                close_val = float(c[4])
+                vol_val = int(c[5]) if len(c) > 5 and c[5] is not None else 0
+                bars[day_str] = (close_val, vol_val)
+        return bars, None
+    except UpstoxError:
+        raise
+    except Exception:
+        return {}, None
     finally:
         if owns_client:
             await http.aclose()

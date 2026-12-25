@@ -6,6 +6,7 @@ import asyncio
 import csv
 import hmac
 import io
+import json
 import logging
 import math
 import os
@@ -53,8 +54,26 @@ from app.calc import (
 from app.config import settings
 from app.database import get_db, init_db, log_db_error
 from app.market_hours import MARKET_CLOSE_TIME, MARKET_OPEN_TIME, NSE_HOLIDAYS, is_market_open, market_status_label
-from app.models import OptionRow, StockOptionRow, Trade
+from app.models import (
+    AlertEvent,
+    AlertRule,
+    HistoricalOptionBar,
+    Investment,
+    InvestmentSnapshot,
+    OptionRow,
+    SellMarginSnapshot,
+    StockOptionRow,
+    Trade,
+    Watchlist,
+    WatchlistItem,
+    WatchlistSnapshot,
+)
 from app.schemas import (
+    AlertRuleIn,
+    ChatMessageIn,
+    InvestmentCloseIn,
+    InvestmentIn,
+    InvestmentUpdateIn,
     OptionRowComputed,
     OptionRowIn,
     OptionsResponse,
@@ -65,12 +84,49 @@ from app.schemas import (
     TradeIn,
     TradeOut,
     VisibleStocksIn,
+    WatchlistCreateIn,
+    WatchlistItemIn,
+    WatchlistStarToggleIn,
+)
+from app.alerts import (
+    ensure_default_alert_rule,
+    run_alert_checks,
+    serialize_alerts_payload,
+    upsert_alert_rule,
+)
+from app.chatbot import (
+    handle_chat_message,
+    is_owner_sender,
+    mark_webhook_message_processed,
+    verify_waha_hmac,
+)
+from app.historical_stocks import (
+    HistoricalJobState,
+    fetch_historical_for_symbol,
+    list_past_trading_dates,
+    save_sell_margin_snapshot,
 )
 from app.instruments import (
     StockUniverse,
     load_or_download_instruments,
     select_strikes_around_spot,
 )
+from app.investments import (
+    backfill_missed_snapshots,
+    recompute_investment_snapshots,
+    resolve_instrument_keys,
+    save_daily_snapshots_after_close,
+    serialize_investments_payload,
+    upsert_investment_snapshot,
+)
+from app.watchlist import (
+    backfill_watchlist_snapshots,
+    get_or_create_watchlist,
+    save_watchlist_snapshots_after_close,
+    serialize_watchlist_payload,
+    toggle_star_item,
+)
+from app.whatsapp import deliver_pending_alerts, send_daily_summary_if_due, send_waha_text
 from app.security import (
     OAUTH_STATE_COOKIE_NAME,
     SESSION_COOKIE_NAME,
@@ -486,6 +542,140 @@ async def _background_poller_loop() -> None:
         await asyncio.sleep(wait_sec)
 
 
+async def _refresh_watched_live_prices(db: Session, token: Optional[str]) -> list[AlertEvent]:
+    """Fetch live LTPs for OPEN investments and ACTIVE watchlist items and evaluate alerts."""
+    if not is_market_open():
+        return []
+
+    open_invs = db.execute(select(Investment).where(Investment.status == "OPEN")).scalars().all()
+    active_wl = db.execute(select(WatchlistItem).where(WatchlistItem.status == "ACTIVE")).scalars().all()
+    if not open_invs and not active_wl:
+        return []
+
+    if not token:
+        return run_alert_checks(db, {}, {}, data_ok=False, data_error="Upstox token missing")
+    if get_upstox_call_stats()["calls_last_30m"] >= settings.max_calls_per_30min:
+        return run_alert_checks(db, {}, {}, data_ok=False, data_error="Upstox call budget reached")
+
+    keys: set[str] = set()
+    inv_map: list[tuple[Investment, Optional[str], Optional[str]]] = []
+    for inv in open_invs:
+        eq_k, opt_k = resolve_instrument_keys(
+            db, stock_poller.universe, inv.symbol, inv.expiry, inv.strike, inv.option_type
+        )
+        inv_map.append((inv, eq_k, opt_k))
+        if eq_k:
+            keys.add(eq_k)
+        if opt_k:
+            keys.add(opt_k)
+
+    wl_map: list[tuple[WatchlistItem, Optional[str], Optional[str]]] = []
+    for it in active_wl:
+        if it.item_type == "STOCK":
+            entry = stock_poller.universe.stocks.get(it.symbol)
+            eq_k = entry.eq_instrument_key if entry else None
+            opt_k = None
+        else:
+            eq_k, opt_k = resolve_instrument_keys(
+                db, stock_poller.universe, it.symbol, it.expiry, it.strike, it.option_type
+            )
+        wl_map.append((it, eq_k, opt_k))
+        if eq_k:
+            keys.add(eq_k)
+        if opt_k:
+            keys.add(opt_k)
+
+    if not keys:
+        return []
+
+    ltps: dict[str, float] = {}
+    key_list = sorted(keys)
+    try:
+        for i in range(0, len(key_list), 200):
+            batch = await fetch_ltp_batch(token, key_list[i : i + 200])
+            ltps.update(batch)
+    except Exception as exc:
+        return run_alert_checks(db, {}, {}, data_ok=False, data_error=str(exc)[:150])
+
+    if not ltps:
+        return run_alert_checks(db, {}, {}, data_ok=False, data_error="No live LTP returned by Upstox")
+
+    inv_prices: dict[int, tuple[Optional[float], Optional[float]]] = {}
+    wl_prices: dict[int, tuple[Optional[float], Optional[float]]] = {}
+    upserts: list[StockOptionRowIn] = []
+    for inv, eq_k, opt_k in inv_map:
+        s_px = ltps.get(eq_k) if eq_k else None
+        o_px = ltps.get(opt_k) if opt_k else None
+        inv_prices[inv.id] = (s_px, o_px)
+        if inv.symbol != "NIFTY" and (s_px is not None or o_px is not None):
+            upserts.append(
+                StockOptionRowIn(
+                    symbol=inv.symbol,
+                    expiry=inv.expiry,
+                    strike=inv.strike,
+                    option_type=inv.option_type,
+                    ltp=o_px,
+                    spot_price=s_px,
+                    lot_size=inv.lot_size,
+                    instrument_key=opt_k,
+                )
+            )
+    for it, eq_k, opt_k in wl_map:
+        s_px = ltps.get(eq_k) if eq_k else None
+        o_px = ltps.get(opt_k) if opt_k else None
+        wl_prices[it.id] = (s_px, o_px)
+        if it.item_type == "CONTRACT" and it.symbol != "NIFTY" and (s_px is not None or o_px is not None):
+            entry = stock_poller.universe.stocks.get(it.symbol)
+            upserts.append(
+                StockOptionRowIn(
+                    symbol=it.symbol,
+                    expiry=it.expiry,
+                    strike=it.strike,
+                    option_type=it.option_type,
+                    ltp=o_px,
+                    spot_price=s_px,
+                    lot_size=entry.lot_size if entry else settings.lot_size,
+                    instrument_key=opt_k,
+                )
+            )
+    if upserts:
+        _upsert_stock_rows(db, upserts, source="upstox")
+    return run_alert_checks(db, inv_prices, wl_prices, data_ok=True)
+
+
+async def _investments_eod_loop() -> None:
+    """Backfill missed trading days on startup and save daily EOD snapshots after 15:30 IST."""
+    await asyncio.sleep(2.0)
+    db = _open_db_session()
+    try:
+        token = get_active_token(db)
+        await backfill_missed_snapshots(db, stock_poller.universe, token=token)
+        await backfill_watchlist_snapshots(db, stock_poller.universe, token=token)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Investments/Watchlist startup backfill error: %s", exc)
+    finally:
+        _close_db_session(db)
+
+    while True:
+        db = _open_db_session()
+        try:
+            token = get_active_token(db)
+            await _refresh_watched_live_prices(db, token)
+            await save_daily_snapshots_after_close(db, stock_poller.universe, token=token)
+            await save_watchlist_snapshots_after_close(db, stock_poller.universe, token=token)
+            await deliver_pending_alerts(db)
+            await send_daily_summary_if_due(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Investments/Watchlist EOD save error: %s", exc)
+        finally:
+            _close_db_session(db)
+        await asyncio.sleep(60.0)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     validate_session_secret(settings.session_secret)
@@ -509,16 +699,20 @@ async def lifespan(_: FastAPI):
     stock_poller.backoff_seconds = settings.hot_poll_seconds
     instruments_task = asyncio.create_task(_refresh_instruments_loop())
     poller_task = asyncio.create_task(_background_poller_loop())
+    investments_task = asyncio.create_task(_investments_eod_loop())
     try:
         yield
     finally:
         stock_poller.poller_state = "stopped"
         instruments_task.cancel()
         poller_task.cancel()
+        investments_task.cancel()
         with suppress(asyncio.CancelledError):
             await instruments_task
         with suppress(asyncio.CancelledError):
             await poller_task
+        with suppress(asyncio.CancelledError):
+            await investments_task
 
 
 app = FastAPI(
@@ -583,7 +777,7 @@ def _require_ws_session(websocket: WebSocket) -> bool:
 @app.middleware("http")
 async def auth_and_csrf_middleware(request: Request, call_next):
     path = request.url.path
-    if _is_public_path(path):
+    if _is_public_path(path) or path == "/webhooks/waha":
         return await call_next(request)
 
     if path == "/auth/callback" and verify_oauth_state_token(
@@ -851,6 +1045,323 @@ def agent_page(request: Request):
             "market_label": market_status_label(),
         },
     )
+
+
+@app.get("/investments", response_class=HTMLResponse)
+def investments_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "investments.html",
+        {
+            "active_page": "investments",
+            "market_open": is_market_open(),
+            "market_label": market_status_label(),
+        },
+    )
+
+
+@app.get("/api/investments")
+def api_get_investments(db: Session = Depends(get_db)):
+    return serialize_investments_payload(db)
+
+
+@app.post("/api/investments")
+async def api_create_investment(
+    payload: InvestmentIn,
+    db: Session = Depends(get_db),
+):
+    inv = Investment(
+        symbol=payload.symbol.strip().upper(),
+        expiry=payload.expiry.strip()[:10],
+        strike=payload.strike,
+        option_type=payload.option_type,
+        side=payload.side,
+        entry_date=payload.entry_date.strip()[:10],
+        entry_price=payload.entry_price,
+        lots=payload.lots,
+        lot_size=payload.lot_size,
+        margin=payload.margin,
+        note=(payload.note or "").strip() or None,
+        status="OPEN",
+    )
+    db.add(inv)
+    db.commit()
+    db.refresh(inv)
+    token = get_active_token(db)
+    await backfill_missed_snapshots(db, stock_poller.universe, token=token)
+    await save_daily_snapshots_after_close(db, stock_poller.universe, token=token)
+    return serialize_investments_payload(db)
+
+
+@app.put("/api/investments/{inv_id}")
+def api_update_investment(
+    inv_id: int,
+    payload: InvestmentUpdateIn,
+    db: Session = Depends(get_db),
+):
+    inv = db.execute(select(Investment).where(Investment.id == inv_id)).scalar_one_or_none()
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Investment not found.")
+
+    if payload.symbol is not None:
+        inv.symbol = payload.symbol.strip().upper()
+    if payload.expiry is not None:
+        inv.expiry = payload.expiry.strip()[:10]
+    if payload.strike is not None:
+        inv.strike = payload.strike
+    if payload.option_type is not None:
+        inv.option_type = payload.option_type
+    if payload.side is not None:
+        inv.side = payload.side
+    if payload.entry_date is not None:
+        inv.entry_date = payload.entry_date.strip()[:10]
+    if payload.entry_price is not None:
+        inv.entry_price = payload.entry_price
+    if payload.lots is not None:
+        inv.lots = payload.lots
+    if payload.lot_size is not None:
+        inv.lot_size = payload.lot_size
+    if payload.margin is not None or payload.side == "BUY":
+        inv.margin = payload.margin
+    if payload.note is not None:
+        inv.note = payload.note.strip() or None
+    if payload.status is not None:
+        inv.status = payload.status
+    if payload.exit_date is not None:
+        inv.exit_date = payload.exit_date.strip()[:10] or None
+    if payload.exit_price is not None:
+        inv.exit_price = payload.exit_price
+    inv.updated_at = datetime.now(timezone.utc)
+
+    recompute_investment_snapshots(db, inv)
+    db.commit()
+    return serialize_investments_payload(db)
+
+
+@app.post("/api/investments/{inv_id}/close")
+def api_close_investment(
+    inv_id: int,
+    payload: InvestmentCloseIn,
+    db: Session = Depends(get_db),
+):
+    inv = db.execute(select(Investment).where(Investment.id == inv_id)).scalar_one_or_none()
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Investment not found.")
+    exit_d = payload.exit_date.strip()[:10]
+    inv.status = "CLOSED"
+    inv.exit_date = exit_d
+    inv.exit_price = payload.exit_price
+    inv.updated_at = datetime.now(timezone.utc)
+
+    existing_snap = db.execute(
+        select(InvestmentSnapshot).where(
+            InvestmentSnapshot.investment_id == inv.id,
+            InvestmentSnapshot.date == exit_d,
+        )
+    ).scalar_one_or_none()
+    stock_px = existing_snap.stock_price if existing_snap is not None else None
+    upsert_investment_snapshot(db, inv, exit_d, stock_px, payload.exit_price)
+    db.commit()
+    return serialize_investments_payload(db)
+
+
+@app.delete("/api/investments/{inv_id}")
+def api_delete_investment(inv_id: int, db: Session = Depends(get_db)):
+    inv = db.execute(select(Investment).where(Investment.id == inv_id)).scalar_one_or_none()
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Investment not found.")
+    snaps = db.execute(
+        select(InvestmentSnapshot).where(InvestmentSnapshot.investment_id == inv.id)
+    ).scalars().all()
+    for s in snaps:
+        db.delete(s)
+    db.delete(inv)
+    db.commit()
+    return serialize_investments_payload(db)
+
+
+@app.post("/api/investments/sync")
+async def api_sync_investments(db: Session = Depends(get_db)):
+    token = get_active_token(db)
+    await backfill_missed_snapshots(db, stock_poller.universe, token=token)
+    await save_daily_snapshots_after_close(db, stock_poller.universe, token=token)
+    return serialize_investments_payload(db)
+
+
+@app.get("/api/watchlist")
+def api_get_watchlist(db: Session = Depends(get_db)):
+    return serialize_watchlist_payload(db)
+
+
+@app.post("/api/watchlist/lists")
+def api_create_watchlist(payload: WatchlistCreateIn, db: Session = Depends(get_db)):
+    get_or_create_watchlist(db, payload.name)
+    db.commit()
+    return serialize_watchlist_payload(db)
+
+
+@app.post("/api/watchlist/star")
+def api_toggle_watchlist_star(payload: WatchlistStarToggleIn, db: Session = Depends(get_db)):
+    starred = toggle_star_item(
+        db,
+        watchlist_name=payload.watchlist_name,
+        item_type=payload.item_type,
+        symbol=payload.symbol,
+        expiry=payload.expiry,
+        strike=payload.strike,
+        option_type=payload.option_type,
+    )
+    res = serialize_watchlist_payload(db)
+    res["starred"] = starred
+    return res
+
+
+@app.post("/api/watchlist/items")
+async def api_add_watchlist_item(payload: WatchlistItemIn, db: Session = Depends(get_db)):
+    if payload.watchlist_id is not None:
+        wl = db.get(Watchlist, payload.watchlist_id)
+        if wl is None:
+            raise HTTPException(status_code=404, detail="Watchlist not found.")
+    else:
+        wl = get_or_create_watchlist(db, payload.watchlist_name or "Default")
+
+    itype = payload.item_type.strip().upper()
+    sym = payload.symbol.strip().upper()
+    exp = "" if itype == "STOCK" else payload.expiry.strip()[:10]
+    k = 0.0 if itype == "STOCK" else float(payload.strike)
+    opt_t = "" if itype == "STOCK" else payload.option_type.strip().upper()
+
+    existing = db.execute(
+        select(WatchlistItem).where(
+            WatchlistItem.watchlist_id == wl.id,
+            WatchlistItem.item_type == itype,
+            WatchlistItem.symbol == sym,
+            WatchlistItem.expiry == exp,
+            WatchlistItem.strike == k,
+            WatchlistItem.option_type == opt_t,
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        today_str = datetime.now(IST).date().isoformat()
+        item = WatchlistItem(
+            watchlist_id=wl.id,
+            item_type=itype,
+            symbol=sym,
+            expiry=exp,
+            strike=k,
+            option_type=opt_t,
+            added_date=today_str,
+            note=(payload.note or "").strip() or None,
+            status="ACTIVE",
+        )
+        db.add(item)
+        db.commit()
+    token = get_active_token(db)
+    await save_watchlist_snapshots_after_close(db, stock_poller.universe, token=token)
+    return serialize_watchlist_payload(db)
+
+
+@app.delete("/api/watchlist/items/{item_id}")
+def api_delete_watchlist_item(item_id: int, db: Session = Depends(get_db)):
+    item = db.get(WatchlistItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Watchlist item not found.")
+    snaps = db.execute(
+        select(WatchlistSnapshot).where(WatchlistSnapshot.watchlist_item_id == item.id)
+    ).scalars().all()
+    for s in snaps:
+        db.delete(s)
+    db.delete(item)
+    db.commit()
+    return serialize_watchlist_payload(db)
+
+
+@app.post("/api/watchlist/sync")
+async def api_sync_watchlist(db: Session = Depends(get_db)):
+    token = get_active_token(db)
+    await backfill_watchlist_snapshots(db, stock_poller.universe, token=token)
+    await save_watchlist_snapshots_after_close(db, stock_poller.universe, token=token)
+    return serialize_watchlist_payload(db)
+
+
+@app.get("/api/alerts")
+def api_get_alerts(db: Session = Depends(get_db)):
+    return serialize_alerts_payload(db)
+
+
+@app.put("/api/alerts/{item_kind}/{item_id}")
+def api_upsert_alert_rule(
+    item_kind: str,
+    item_id: int,
+    payload: AlertRuleIn,
+    db: Session = Depends(get_db),
+):
+    norm_kind = item_kind.strip().upper()
+    if norm_kind not in ("INVESTMENT", "WATCHLIST"):
+        raise HTTPException(status_code=400, detail="item_kind must be INVESTMENT or WATCHLIST")
+    upsert_alert_rule(
+        db,
+        norm_kind,
+        item_id,
+        enabled=payload.enabled,
+        loss_pct=payload.loss_pct,
+        price_source=payload.price_source,
+        target_price=payload.target_price,
+        stop_loss_price=payload.stop_loss_price,
+        expiry_days=payload.expiry_days,
+    )
+    db.commit()
+    return serialize_alerts_payload(db)
+
+
+@app.post("/api/chat")
+async def api_chat(payload: ChatMessageIn, db: Session = Depends(get_db)):
+    reply = await handle_chat_message(
+        db,
+        channel_key="web:admin",
+        text=payload.message,
+    )
+    return {"reply": reply}
+
+
+@app.post("/webhooks/waha")
+async def waha_webhook(request: Request, db: Session = Depends(get_db)):
+    raw_body = await request.body()
+    sig = request.headers.get("X-Webhook-Hmac")
+    if not verify_waha_hmac(raw_body, sig):
+        raise HTTPException(status_code=403, detail="Invalid webhook HMAC signature")
+
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+
+    if data.get("event") != "message":
+        return {"status": "ignored", "reason": "non_message_event"}
+
+    msg = data.get("payload") or {}
+    if msg.get("fromMe"):
+        return {"status": "ignored", "reason": "own_message"}
+
+    sender = msg.get("from") or ""
+    if not is_owner_sender(sender):
+        return {"status": "ignored", "reason": "wrong_sender"}
+
+    msg_id = str(msg.get("id") or "").strip()
+    if msg_id and not mark_webhook_message_processed(db, msg_id):
+        return {"status": "ignored", "reason": "duplicate"}
+
+    body_text = (msg.get("body") or "").strip()
+    if not body_text:
+        return {"status": "ignored", "reason": "empty_body"}
+
+    reply = await handle_chat_message(
+        db,
+        channel_key=f"whatsapp:{sender}",
+        text=body_text,
+    )
+    await send_waha_text(reply, chat_id=sender)
+    return {"status": "ok", "reply": reply}
 
 
 @app.get("/settings", response_class=HTMLResponse)
@@ -1160,6 +1671,11 @@ def _build_options_response(
                 be_pct=b_pct,
                 margin=margin,
                 margin_source=margin_source,
+                margin_fetched_at=(
+                    datetime.now(IST).strftime("%d %b, %I:%M %p IST")
+                    if (norm_side == "SELL" and margin is not None)
+                    else None
+                ),
                 classification=cls,
                 no_data_reason=no_data_reason,
                 instrument_key=r.instrument_key,
@@ -2002,6 +2518,11 @@ def _build_stock_options_response(
                 profit_at_target=profit_val,
                 margin=margin,
                 margin_source=margin_source,
+                margin_fetched_at=(
+                    datetime.now(IST).strftime("%d %b, %I:%M %p IST")
+                    if (norm_side == "SELL" and margin is not None)
+                    else None
+                ),
                 classification=cls,
                 price_quality=price_quality,
                 roi_warn=roi_warn,
@@ -2127,6 +2648,436 @@ def _build_stock_options_response(
         warning=effective_warning,
         counts=counts,
         rows=paged_rows,
+        available_data_dates=list_past_trading_dates(expiry=selected_expiry),
+    )
+
+
+hist_job = HistoricalJobState()
+
+
+async def _run_historical_all_job(expiry: str, trade_date: str) -> None:
+    """Background job to fetch V3 daily candles for all F&O stocks sequentially."""
+    symbols = sorted(stock_poller.universe.stocks.keys())
+    hist_job.done = 0
+    hist_job.total = len(symbols)
+    hist_job.complete = False
+    hist_job.error = None
+    try:
+        for sym in symbols:
+            db = _open_db_session()
+            try:
+                token = get_active_token(db)
+                _, err = await fetch_historical_for_symbol(
+                    db, stock_poller.universe, token, sym, expiry, trade_date
+                )
+                if err:
+                    hist_job.error = err
+                    if "Upstox Plus" in err or "budget" in err:
+                        break
+            finally:
+                _close_db_session(db)
+            hist_job.done += 1
+        hist_job.complete = True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        hist_job.error = str(exc)[:200]
+        hist_job.complete = True
+    finally:
+        hist_job.running = False
+
+
+def _start_historical_all_job(expiry: str, trade_date: str) -> None:
+    key = f"{expiry}|{trade_date}"
+    if hist_job.running and hist_job.key == key:
+        return
+    if hist_job.task is not None and not hist_job.task.done():
+        hist_job.task.cancel()
+    hist_job.key = key
+    hist_job.running = True
+    hist_job.done = 0
+    hist_job.total = len(stock_poller.universe.stocks)
+    hist_job.complete = False
+    hist_job.error = None
+    hist_job.task = asyncio.create_task(_run_historical_all_job(expiry, trade_date))
+
+
+async def _build_stock_historical_response(
+    db: Session,
+    trade_date: str,
+    symbol: Optional[str] = None,
+    expiry: Optional[str] = None,
+    target_price: Optional[float] = None,
+    spot_override: Optional[float] = None,
+    default_move_pct: float = settings.default_move_pct,
+    target_mode: str = "fixed",
+    extra_move_pct: float = settings.extra_move_pct,
+    be_min: float = settings.be_min_pct,
+    be_max: Optional[float] = settings.be_max_pct,
+    roi_min: float = settings.roi_min_pct,
+    option_type: Optional[str] = None,
+    max_strike: Optional[float] = None,
+    max_cost: Optional[float] = None,
+    min_ltp: float = settings.min_ltp,
+    include_charges: bool = False,
+    classification: Optional[str] = None,
+    side: str = "BUY",
+    sell_scenario: str = settings.sell_scenario,
+    search: Optional[str] = None,
+    sort: str = "classification",
+    page: int = 1,
+    page_size: int = 50,
+) -> StockOptionsResponse:
+    """Build StockOptionsResponse for a chosen past trading date D using cached V3 candles."""
+    norm_side = side.strip().upper()
+    norm_sell_scenario = "adverse" if (sell_scenario or "").strip().lower() == "adverse" else "flat"
+    norm_target_mode = "beyond_be" if (target_mode or "").strip().lower() == "beyond_be" else "fixed"
+    norm_symbol = symbol.strip().upper() if symbol and symbol.strip().upper() != "ALL" else None
+    norm_type = option_type.strip().upper() if option_type and option_type.strip().upper() in ("CE", "PE") else None
+
+    expiries = sorted(stock_poller.universe.expiries) if stock_poller.universe.expiries else []
+    selected_expiry = expiry or stock_poller.universe.nearest_expiry or (expiries[0] if expiries else "")
+    symbols = sorted(stock_poller.universe.stocks.keys())
+    token_status = get_token_status(db)
+    available_dates = list_past_trading_dates(expiry=selected_expiry)
+    lot_note = "Lot sizes shown are today's live lot sizes"
+
+    today_str = datetime.now(IST).date().isoformat()
+    if selected_expiry and selected_expiry < today_str:
+        return StockOptionsResponse(
+            market_open=is_market_open(),
+            market_label=market_status_label(),
+            be_min=be_min,
+            be_max=be_max,
+            roi_min=roi_min,
+            default_move_pct=default_move_pct,
+            target_mode=norm_target_mode,
+            extra_move_pct=extra_move_pct,
+            include_charges=include_charges,
+            side=norm_side,
+            sell_scenario=norm_sell_scenario,
+            selected_symbol=norm_symbol,
+            symbols=symbols,
+            selected_expiry=selected_expiry or None,
+            expiries=expiries,
+            target_price=target_price if norm_symbol else None,
+            warning="Expired contracts need Upstox Plus",
+            counts={"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0},
+            rows=[],
+            data_date=trade_date,
+            available_data_dates=available_dates,
+            lot_size_note=lot_note,
+        )
+
+    warning_msg: Optional[str] = None
+    if norm_symbol is not None:
+        _, fetch_err = await fetch_historical_for_symbol(
+            db, stock_poller.universe, token_status["token"], norm_symbol, selected_expiry, trade_date
+        )
+        if fetch_err:
+            warning_msg = fetch_err
+    else:
+        job_key = f"{selected_expiry}|{trade_date}"
+        if hist_job.key != job_key or (not hist_job.running and not hist_job.complete):
+            if len(stock_poller.universe.stocks) > 0:
+                # Check if at least one bar already exists when universe is populated & no token
+                existing_cnt = db.execute(
+                    select(HistoricalOptionBar.id).where(
+                        HistoricalOptionBar.expiry == selected_expiry,
+                        HistoricalOptionBar.trade_date == trade_date,
+                    ).limit(1)
+                ).scalar_one_or_none()
+                if existing_cnt is None or token_status["token"]:
+                    _start_historical_all_job(selected_expiry, trade_date)
+        if hist_job.running and not hist_job.complete:
+            return StockOptionsResponse(
+                market_open=is_market_open(),
+                market_label=market_status_label(),
+                be_min=be_min,
+                be_max=be_max,
+                roi_min=roi_min,
+                default_move_pct=default_move_pct,
+                target_mode=norm_target_mode,
+                extra_move_pct=extra_move_pct,
+                include_charges=include_charges,
+                side=norm_side,
+                sell_scenario=norm_sell_scenario,
+                selected_symbol=None,
+                symbols=symbols,
+                selected_expiry=selected_expiry or None,
+                expiries=expiries,
+                target_price=None,
+                counts={"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0},
+                rows=[],
+                data_date=trade_date,
+                available_data_dates=available_dates,
+                hist_job_running=True,
+                hist_job_done=hist_job.done,
+                hist_job_total=hist_job.total,
+                hist_job_complete=False,
+                hist_job_error=hist_job.error,
+                lot_size_note=lot_note,
+            )
+        if hist_job.error:
+            warning_msg = hist_job.error
+
+    stmt = select(HistoricalOptionBar).where(
+        HistoricalOptionBar.expiry == selected_expiry,
+        HistoricalOptionBar.trade_date == trade_date,
+    )
+    if norm_symbol is not None:
+        stmt = stmt.where(HistoricalOptionBar.symbol == norm_symbol)
+    if norm_type is not None:
+        stmt = stmt.where(HistoricalOptionBar.option_type == norm_type)
+    if max_strike is not None:
+        stmt = stmt.where(HistoricalOptionBar.strike <= max_strike)
+    if search and search.strip():
+        q = f"%{search.strip().upper()}%"
+        stmt = stmt.where(HistoricalOptionBar.symbol.like(q))
+
+    bars = db.execute(stmt).scalars().all()
+
+    margin_rows = db.execute(
+        select(SellMarginSnapshot).where(
+            SellMarginSnapshot.expiry == selected_expiry,
+            SellMarginSnapshot.margin_date == trade_date,
+        )
+    ).scalars().all()
+    margin_map = {
+        (m.symbol, m.expiry, m.strike, m.option_type): (m.margin, m.fetched_at)
+        for m in margin_rows
+    }
+
+    computed_rows: list[StockOptionRowComputed] = []
+    for b in bars:
+        entry = stock_poller.universe.stocks.get(b.symbol)
+        eff_lot_size = entry.lot_size if entry else settings.lot_size
+        eff_spot = spot_override if (norm_symbol and spot_override is not None) else b.stock_close
+        p_close = b.option_close
+
+        if p_close is not None and p_close < min_ltp:
+            continue
+        if max_cost is not None and p_close is not None and (p_close * eff_lot_size) > max_cost:
+            continue
+
+        if p_close is None or b.volume is None or b.volume <= 0 or eff_spot is None:
+            computed_rows.append(
+                StockOptionRowComputed(
+                    id=b.id,
+                    source="historical_v3",
+                    symbol=b.symbol,
+                    expiry=b.expiry,
+                    strike=b.strike,
+                    option_type=b.option_type,
+                    ltp=p_close,
+                    spot_price=eff_spot,
+                    lot_size=eff_lot_size,
+                    volume=b.volume,
+                    break_even=None,
+                    be_pct=None,
+                    roi_pct=None,
+                    margin=None,
+                    instrument_key=b.instrument_key,
+                    classification="NO DATA",
+                    no_data_reason="No trade",
+                    updated_at=b.fetched_at,
+                )
+            )
+            continue
+
+        be = break_even(b.option_type, b.strike, p_close)
+        be_pct_raw = be_move_pct(b.option_type, be, eff_spot)
+        be_pct_disp = round(be_pct_raw, 2) if be_pct_raw is not None else None
+
+        if norm_symbol and target_price is not None:
+            row_target = target_price
+        elif norm_side == "SELL":
+            if norm_sell_scenario == "adverse":
+                row_target = (
+                    eff_spot * (1.0 + default_move_pct / 100.0)
+                    if b.option_type == "CE"
+                    else eff_spot * (1.0 - default_move_pct / 100.0)
+                )
+            else:
+                row_target = eff_spot
+        elif norm_target_mode == "beyond_be":
+            row_target = beyond_be_target(b.option_type, be, eff_spot, extra_move_pct)
+        else:
+            row_target = (
+                eff_spot * (1.0 + default_move_pct / 100.0)
+                if b.option_type == "CE"
+                else eff_spot * (1.0 - default_move_pct / 100.0)
+            )
+
+        saved_margin_info = margin_map.get((b.symbol, b.expiry, b.strike, b.option_type))
+        saved_margin = saved_margin_info[0] if saved_margin_info else None
+        margin_ts = (
+            saved_margin_info[1].astimezone(IST).strftime("%d %b, %I:%M %p IST")
+            if saved_margin_info and saved_margin_info[1]
+            else None
+        )
+
+        if norm_side == "SELL" and saved_margin is None:
+            computed_rows.append(
+                StockOptionRowComputed(
+                    id=b.id,
+                    source="historical_v3",
+                    symbol=b.symbol,
+                    expiry=b.expiry,
+                    strike=b.strike,
+                    option_type=b.option_type,
+                    ltp=p_close,
+                    spot_price=eff_spot,
+                    lot_size=eff_lot_size,
+                    volume=b.volume,
+                    break_even=be,
+                    be_pct=be_pct_disp,
+                    roi_pct=None,
+                    margin=None,
+                    margin_source="unavailable",
+                    classification="NO DATA",
+                    no_data_reason="Margin not saved",
+                    target_used=round(row_target, 2),
+                    instrument_key=b.instrument_key,
+                    updated_at=b.fetched_at,
+                )
+            )
+            continue
+
+        metrics = compute_option_metrics(
+            option_type=b.option_type,
+            strike=b.strike,
+            ltp=p_close,
+            nifty_spot=eff_spot,
+            target_nifty=row_target,
+            lot_size=eff_lot_size,
+            side=norm_side,
+            span_margin=saved_margin if norm_side == "SELL" else None,
+        )
+        margin_val = margin_required(
+            norm_side,
+            p_close,
+            eff_lot_size,
+            span_margin=saved_margin if norm_side == "SELL" else None,
+        )
+        roi_raw = metrics["roi_pct_raw"]
+        profit_val = metrics["profit"]
+        val_at_target = metrics["value_at_target"]
+
+        est_ch = None
+        total_cost = None
+        net_prof = None
+        net_roi = None
+        if include_charges and margin_val and margin_val > 0:
+            est_ch = estimate_roundtrip_charges(
+                entry_amount=p_close * eff_lot_size,
+                exit_amount=(val_at_target or 0.0) * eff_lot_size,
+                brokerage_per_order=settings.charges_brokerage_per_order,
+                rate_pct=settings.charges_rate_pct,
+            )
+            total_cost = round(p_close * eff_lot_size + est_ch, 2) if norm_side == "BUY" else margin_val
+            net_prof = round(profit_val - est_ch, 2)
+            net_roi = round(net_prof / margin_val * 100.0, 2)
+
+        cls_label = classify_option(
+            be_pct=be_pct_raw,
+            roi_pct=roi_raw,
+            be_min=be_min,
+            roi_min=roi_min,
+            side=norm_side,
+            be_max=be_max,
+        )
+        computed_rows.append(
+            StockOptionRowComputed(
+                id=b.id,
+                source="historical_v3",
+                symbol=b.symbol,
+                expiry=b.expiry,
+                strike=b.strike,
+                option_type=b.option_type,
+                ltp=p_close,
+                spot_price=eff_spot,
+                lot_size=eff_lot_size,
+                volume=b.volume,
+                break_even=be,
+                be_pct=be_pct_disp,
+                value_at_target=val_at_target,
+                roi_pct=metrics["roi_pct"],
+                profit_at_target=profit_val,
+                margin=margin_val,
+                margin_source="saved" if norm_side == "SELL" else "premium",
+                margin_fetched_at=margin_ts,
+                classification=cls_label,
+                est_charges=est_ch,
+                total_cost_with_charges=total_cost,
+                net_profit=net_prof,
+                net_roi_pct=net_roi,
+                target_used=round(row_target, 2),
+                instrument_key=b.instrument_key,
+                updated_at=b.fetched_at,
+            )
+        )
+
+    counts = {"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0}
+    for r in computed_rows:
+        counts[r.classification] = counts.get(r.classification, 0) + 1
+    total_matching = len(computed_rows)
+
+    if classification and classification.strip().upper() != "ALL":
+        allowed = {c.strip().upper() for c in classification.split(",") if c.strip()}
+        computed_rows = [r for r in computed_rows if r.classification in allowed]
+
+    cls_rank = {"QUALIFIED": 0, "PARTIAL": 1, "REJECTED": 2, "NO DATA": 3}
+    if sort == "roi_pct":
+        computed_rows.sort(key=lambda r: (-(r.roi_pct if r.roi_pct is not None else -1e9), r.symbol, r.strike))
+    elif sort == "be_pct":
+        computed_rows.sort(key=lambda r: (-(r.be_pct if r.be_pct is not None else -1e9), r.symbol, r.strike))
+    else:
+        computed_rows.sort(key=lambda r: (cls_rank.get(r.classification, 9), -(r.roi_pct if r.roi_pct is not None else -1e9), r.symbol, r.strike))
+
+    total_rows = len(computed_rows)
+    safe_ps = max(1, min(page_size, 200))
+    total_pages = max(1, math.ceil(total_rows / safe_ps))
+    safe_page = max(1, min(page, total_pages))
+    start_idx = (safe_page - 1) * safe_ps
+    paged_rows = computed_rows[start_idx : start_idx + safe_ps]
+
+    return StockOptionsResponse(
+        market_open=is_market_open(),
+        market_label=market_status_label(),
+        be_min=be_min,
+        be_max=be_max,
+        roi_min=roi_min,
+        default_move_pct=default_move_pct,
+        target_mode=norm_target_mode,
+        extra_move_pct=extra_move_pct,
+        include_charges=include_charges,
+        side=norm_side,
+        sell_scenario=norm_sell_scenario,
+        selected_symbol=norm_symbol,
+        symbols=symbols,
+        selected_expiry=selected_expiry or None,
+        expiries=expiries,
+        target_price=target_price if norm_symbol else None,
+        total_matching=total_matching,
+        total_rows=total_rows,
+        page=safe_page,
+        page_size=safe_ps,
+        stocks_loaded=len({r.symbol for r in computed_rows}),
+        stocks_total=len(symbols),
+        upstox_connected=token_status["connected"],
+        needs_relogin=token_status["needs_relogin"],
+        warning=warning_msg,
+        counts=counts,
+        rows=paged_rows,
+        data_date=trade_date,
+        available_data_dates=available_dates,
+        hist_job_running=False,
+        hist_job_done=hist_job.done,
+        hist_job_total=hist_job.total,
+        hist_job_complete=True,
+        hist_job_error=hist_job.error,
+        lot_size_note=lot_note,
     )
 
 
@@ -2165,7 +3116,35 @@ async def _build_stock_options_response_with_margins(
     sort: str = "classification",
     page: int = 1,
     page_size: int = 50,
+    data_date: Optional[str] = None,
 ) -> StockOptionsResponse:
+    if data_date and data_date.strip().lower() not in ("", "live"):
+        return await _build_stock_historical_response(
+            db=db,
+            trade_date=data_date.strip()[:10],
+            symbol=symbol,
+            expiry=expiry,
+            target_price=target_price,
+            spot_override=spot_override,
+            default_move_pct=default_move_pct,
+            target_mode=target_mode,
+            extra_move_pct=extra_move_pct,
+            be_min=be_min,
+            be_max=be_max,
+            roi_min=roi_min,
+            option_type=option_type,
+            max_strike=max_strike,
+            max_cost=max_cost,
+            min_ltp=min_ltp,
+            include_charges=include_charges,
+            classification=classification,
+            side=side,
+            sell_scenario=sell_scenario,
+            search=search,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+        )
     norm_side = side.strip().upper()
     norm_move_source = "historical" if (move_source or "").strip().lower() == "historical" else "fixed"
     span_margins: dict[str, Optional[float]] = {}
@@ -2264,10 +3243,8 @@ async def _build_stock_options_response_with_margins(
             ]
             items = [(r.instrument_key, r.lot_size) for r in candidates]
             margin_total = len(items)
-            if not is_market_open():
-                margin_reason = "Market closed"
-            elif not status["token"] or status["needs_relogin"]:
-                margin_reason = "Upstox not connected"
+            if not status["token"] or status["needs_relogin"]:
+                margin_reason = "Market closed" if not is_market_open() else "Upstox not connected"
             elif items:
                 stock_poller.margin_fetching = True
                 stock_poller.margin_fetched = 0
@@ -2281,8 +3258,25 @@ async def _build_stock_options_response_with_margins(
                         stock_poller.margin_fetched = margin_fetched
                 finally:
                     stock_poller.margin_fetching = False
-                if not span_margins and margin_reason is None and items:
-                    margin_reason = "Margin API failed"
+                if span_margins:
+                    today_ist_str = datetime.now(IST).date().isoformat()
+                    now_utc = datetime.now(timezone.utc)
+                    for r in candidates:
+                        m_val = span_margins.get(r.instrument_key or "")
+                        if m_val is not None:
+                            save_sell_margin_snapshot(
+                                db,
+                                symbol=r.symbol,
+                                expiry=r.expiry,
+                                strike=r.strike,
+                                option_type=r.option_type,
+                                margin_date=today_ist_str,
+                                margin=m_val,
+                                fetched_at=now_utc,
+                            )
+                    db.commit()
+                elif margin_reason is None and items:
+                    margin_reason = "Market closed" if not is_market_open() else "Margin API failed"
 
     return _build_stock_options_response(
         db=db,
@@ -2347,6 +3341,7 @@ async def get_stock_options(
     sort: str = Query(default="classification"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
+    data_date: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
 ):
     return await _build_stock_options_response_with_margins(
@@ -2376,6 +3371,7 @@ async def get_stock_options(
         sort=sort,
         page=page,
         page_size=page_size,
+        data_date=data_date,
     )
 
 

@@ -80,6 +80,7 @@ body {
 
 .nav-links {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -647,18 +648,18 @@ body.login-body {
 .login-atmosphere {
   position: absolute;
   left: 50%;
-  top: calc(max(72vh, 520px) - 240px);
+  top: calc(max(72vh, 520px) - 260px);
   transform: translateX(-50%);
-  width: min(1400px, 170vw);
-  height: 360px;
+  width: min(1500px, 180vw);
+  height: 400px;
   background: radial-gradient(
-    ellipse 60% 70% at 50% 80%,
-    rgba(219, 228, 245, 0.22) 0%,
-    rgba(96, 165, 250, 0.16) 38%,
-    rgba(30, 58, 138, 0.08) 65%,
-    transparent 82%
+    ellipse 58% 72% at 50% 82%,
+    rgba(226, 232, 240, 0.24) 0%,
+    rgba(71, 96, 152, 0.18) 40%,
+    rgba(30, 41, 59, 0.08) 68%,
+    transparent 85%
   );
-  filter: blur(22px);
+  filter: blur(26px);
 }
 
 .login-horizon {
@@ -666,15 +667,15 @@ body.login-body {
   left: 50%;
   top: max(72vh, 520px);
   transform: translateX(-50%);
-  width: max(1600px, 180vw);
-  height: 1100px;
+  width: max(1700px, 185vw);
+  height: 1120px;
   border-radius: 50%;
-  background: radial-gradient(circle at 50% 0%, #0b0f18 0%, #06070b 32%);
-  border-top: 1.5px solid #dbe4f5;
+  background: radial-gradient(circle at 50% 0%, #0b0e16 0%, #06070b 32%);
+  border-top: 2px solid rgba(226, 232, 240, 0.85);
   box-shadow:
-    0 -2px 22px rgba(219, 228, 245, 0.55),
-    0 -16px 75px rgba(96, 165, 250, 0.32),
-    inset 0 12px 40px rgba(219, 228, 245, 0.1);
+    0 -2px 26px rgba(226, 232, 240, 0.55),
+    0 -20px 90px rgba(96, 132, 200, 0.34),
+    inset 0 10px 44px rgba(219, 228, 245, 0.1);
 }
 
 .login-stage {
@@ -719,7 +720,7 @@ body.login-body {
 .login-heading {
   margin: 0;
   font-size: 52px;
-  font-weight: 700;
+  font-weight: 500;
   letter-spacing: -0.025em;
   line-height: 1.1;
   color: #f8fafc;
@@ -764,11 +765,12 @@ body.login-body {
   height: 52px;
   padding: 0 1rem;
   border-radius: 12px;
-  border: 1px solid #2b3242;
-  background: #0e121b;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(8px);
   color: #f8fafc;
   font-size: 0.95rem;
-  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
 }
 
 .login-fields input::placeholder {
@@ -1018,6 +1020,252 @@ body.stocks-body .option-table tr.cls-qualified:hover {
 .empty-state-next {
   font-size: 13px;
   color: var(--muted);
+}
+
+/* ==========================================================================
+   My Investments (/investments)
+   ========================================================================== */
+.inv-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.inv-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.inv-form {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--panel-border);
+}
+
+.inv-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.inv-note-field {
+  grid-column: span 2;
+}
+
+.inv-close-title {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.inv-chart-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.inv-chart-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  justify-content: space-between;
+}
+
+.inv-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.inv-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.inv-legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.inv-svg-wrap {
+  position: relative;
+  width: 100%;
+  margin-top: 12px;
+}
+
+.inv-svg {
+  width: 100%;
+  height: 260px;
+  display: block;
+}
+
+.inv-tooltip {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  background: rgba(6, 7, 11, 0.94);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.inv-box-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+
+.inv-card {
+  background: rgba(6, 7, 11, 0.65);
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inv-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inv-tick {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.inv-card-title {
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.inv-card-badges {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.inv-card-pnl {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 16px;
+}
+
+@media (max-width: 640px) {
+  .inv-note-field {
+    grid-column: span 1;
+  }
+  .inv-chart-controls .toggle-group {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+}
+
+.star-btn {
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+
+.star-btn:hover {
+  color: var(--amber);
+  background: rgba(251, 191, 36, 0.1);
+}
+
+.star-btn.active {
+  color: var(--amber);
+}
+
+.chat-fab {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 40;
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.chat-panel {
+  position: fixed;
+  right: 24px;
+  bottom: 74px;
+  width: min(360px, calc(100vw - 32px));
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat-log {
+  max-height: 260px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 4px;
+}
+
+.chat-msg {
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+
+.chat-user {
+  align-self: flex-end;
+  background: rgba(59, 130, 246, 0.22);
+  border: 1px solid rgba(59, 130, 246, 0.45);
+}
+
+.chat-bot {
+  align-self: flex-start;
+  background: rgba(6, 7, 11, 0.75);
+  border: 1px solid var(--panel-border);
+}
+
+.chat-form {
+  display: flex;
+  gap: 8px;
+}
+
+.chat-form input {
+  flex: 1;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
 }
 
 @keyframes cellFlash {

@@ -331,3 +331,34 @@ def margin_required(
             return None
         return round(ltp * lot_size, 2)
     return round(span_margin, 2) if span_margin is not None else None
+
+
+def investment_pnl(
+    side: str,
+    entry_price: float,
+    price: Optional[float],
+    lots: int,
+    lot_size: int,
+    margin: Optional[float] = None,
+) -> tuple[Optional[float], Optional[float]]:
+    """Return gross (pnl, pnl_pct) before charges for an investment.
+
+    BUY:  (price - entry_price) * lots * lot_size; % on premium paid.
+    SELL: (entry_price - price) * lots * lot_size; % on margin.
+    """
+    norm_side = side.strip().upper()
+    if norm_side not in ("BUY", "SELL"):
+        raise ValueError(f"Invalid side {side!r}; expected 'BUY' or 'SELL'.")
+    if price is None or lots <= 0 or lot_size <= 0:
+        return None, None
+
+    qty = lots * lot_size
+    if norm_side == "BUY":
+        pnl = round((price - entry_price) * qty, 2)
+        premium_paid = entry_price * qty
+        pnl_pct = round((pnl / premium_paid) * 100.0, 2) if premium_paid > 0 else None
+        return pnl, pnl_pct
+
+    pnl = round((entry_price - price) * qty, 2)
+    pnl_pct = round((pnl / margin) * 100.0, 2) if (margin is not None and margin > 0) else None
+    return pnl, pnl_pct

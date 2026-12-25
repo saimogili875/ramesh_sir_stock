@@ -169,6 +169,7 @@ class StockOptionRowComputed(BaseModel):
     target_used: Optional[float] = None
     price_age_seconds: Optional[float] = None
     instrument_key: Optional[str] = None
+    margin_fetched_at: Optional[str] = None
 
     @field_serializer("updated_at")
     def serialize_updated_at(self, dt: datetime) -> str:
@@ -227,7 +228,88 @@ class StockOptionsResponse(BaseModel):
     warning: Optional[str] = None
     counts: dict[str, int] = Field(default_factory=dict)
     rows: list[StockOptionRowComputed]
+    data_date: str = "live"
+    available_data_dates: list[str] = Field(default_factory=list)
+    hist_job_running: bool = False
+    hist_job_done: int = 0
+    hist_job_total: int = 0
+    hist_job_complete: bool = True
+    hist_job_error: Optional[str] = None
+    lot_size_note: Optional[str] = None
 
 
 class VisibleStocksIn(BaseModel):
     symbols: list[str] = Field(default_factory=list)
+
+
+class InvestmentIn(BaseModel):
+    symbol: str = Field(min_length=1, max_length=32)
+    expiry: str = Field(min_length=8, max_length=32)
+    strike: float = Field(gt=0)
+    option_type: Literal["CE", "PE"]
+    side: Literal["BUY", "SELL"] = "BUY"
+    entry_date: str = Field(min_length=8, max_length=16)
+    entry_price: float = Field(ge=0)
+    lots: int = Field(ge=1, default=1)
+    lot_size: int = Field(ge=1)
+    margin: Optional[float] = Field(default=None, ge=0)
+    note: Optional[str] = None
+
+
+class InvestmentUpdateIn(BaseModel):
+    symbol: Optional[str] = Field(default=None, min_length=1, max_length=32)
+    expiry: Optional[str] = Field(default=None, min_length=8, max_length=32)
+    strike: Optional[float] = Field(default=None, gt=0)
+    option_type: Optional[Literal["CE", "PE"]] = None
+    side: Optional[Literal["BUY", "SELL"]] = None
+    entry_date: Optional[str] = Field(default=None, min_length=8, max_length=16)
+    entry_price: Optional[float] = Field(default=None, ge=0)
+    lots: Optional[int] = Field(default=None, ge=1)
+    lot_size: Optional[int] = Field(default=None, ge=1)
+    margin: Optional[float] = Field(default=None, ge=0)
+    note: Optional[str] = None
+    status: Optional[Literal["OPEN", "CLOSED", "EXPIRED"]] = None
+    exit_date: Optional[str] = Field(default=None, max_length=16)
+    exit_price: Optional[float] = Field(default=None, ge=0)
+
+
+class InvestmentCloseIn(BaseModel):
+    exit_date: str = Field(min_length=8, max_length=16)
+    exit_price: float = Field(ge=0)
+
+
+class WatchlistCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
+class WatchlistItemIn(BaseModel):
+    watchlist_id: Optional[int] = None
+    watchlist_name: Optional[str] = None
+    item_type: Literal["STOCK", "CONTRACT"] = "CONTRACT"
+    symbol: str = Field(min_length=1, max_length=32)
+    expiry: str = ""
+    strike: float = 0.0
+    option_type: str = ""
+    note: Optional[str] = None
+
+
+class WatchlistStarToggleIn(BaseModel):
+    watchlist_name: str = "Default"
+    item_type: Literal["STOCK", "CONTRACT"] = "CONTRACT"
+    symbol: str = Field(min_length=1, max_length=32)
+    expiry: str = ""
+    strike: float = 0.0
+    option_type: str = ""
+
+
+class AlertRuleIn(BaseModel):
+    enabled: bool = True
+    loss_pct: Optional[float] = Field(default=20.0, ge=0)
+    price_source: Literal["OPTION", "STOCK"] = "OPTION"
+    target_price: Optional[float] = Field(default=None, ge=0)
+    stop_loss_price: Optional[float] = Field(default=None, ge=0)
+    expiry_days: int = Field(default=3, ge=0, le=30)
+
+
+class ChatMessageIn(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)

@@ -9,17 +9,24 @@
       <input id="stock-search-input" type="text" placeholder="e.g. RELIANCE, TCS" />
     </label>
 
-    <label class="field hidden">
+    <label class="field">
       <span>Stock</span>
       <select id="stock-select">
         <option value="ALL">All Stocks</option>
       </select>
     </label>
 
-    <label class="field hidden">
+    <label class="field">
       <span>Expiry</span>
       <select id="stock-expiry-select">
         <option value="">Nearest expiry</option>
+      </select>
+    </label>
+
+    <label class="field">
+      <span>Data Date</span>
+      <select id="stock-data-date-select">
+        <option value="live" selected>Live</option>
       </select>
     </label>
 
@@ -126,13 +133,18 @@
       <input id="stock-roi-min" type="number" step="0.5" value="{{ default_roi_min }}" />
     </label>
 
-    <label class="field hidden">
-      <span>Refresh</span>
+    <label class="field">
+      <span>Screen refresh</span>
       <select id="stock-refresh-select">
         <option value="1">1s</option>
         <option value="2">2s</option>
         <option value="5">5s</option>
         <option value="10" selected>10s</option>
+        <option value="15">15s</option>
+        <option value="20">20s</option>
+        <option value="30">30s</option>
+        <option value="45">45s</option>
+        <option value="60">60s</option>
       </select>
     </label>
 
@@ -251,6 +263,8 @@
   </div>
 </section>
 
+<div id="stock-data-date-banner" class="alert alert-info hidden" role="status"></div>
+
 <section class="kpi-grid" aria-label="Shortlist summary">
   <div class="kpi-card">
     <span class="kpi-label">Qualified</span>
@@ -299,14 +313,15 @@
           <th class="num" title="Net Profit after entry + exit charges">Net Profit (₹)</th>
           <th id="stock-th-margin" class="num" title="Maximum loss for a buyer">Cost (premium x lot)</th>
           <th>Class</th>
+          <th title="Add or remove from Default Watchlist">★</th>
         </tr>
       </thead>
       <tbody id="stock-tbody">
-        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
-        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
-        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
-        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
-        <tr class="skeleton-row"><td colspan="14"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="15"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="15"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="15"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="15"><span class="skeleton-bar"></span></td></tr>
+        <tr class="skeleton-row"><td colspan="15"><span class="skeleton-bar"></span></td></tr>
       </tbody>
     </table>
   </div>
@@ -335,6 +350,21 @@
       <button id="stock-next-btn" class="btn btn-secondary btn-sm" type="button">Next</button>
     </div>
   </div>
+</section>
+
+<button id="stock-chat-toggle-btn" class="btn btn-primary chat-fab" type="button">Chat</button>
+<section id="stock-chat-panel" class="panel chat-panel hidden" aria-label="Assistant chat">
+  <div class="panel-header">
+    <h2>Assistant (Records &amp; Alerts)</h2>
+    <button id="stock-chat-close-btn" class="btn btn-secondary btn-sm" type="button">Close</button>
+  </div>
+  <div id="stock-chat-log" class="chat-log">
+    <div class="chat-msg chat-bot">Ask about your investments, P/L, watchlist, or alert rules.</div>
+  </div>
+  <form id="stock-chat-form" class="chat-form">
+    <input id="stock-chat-input" type="text" placeholder="e.g. Show my investments P/L" required />
+    <button id="stock-chat-send-btn" class="btn btn-primary btn-sm" type="submit">Send</button>
+  </form>
 </section>
 {% endblock %}
 
