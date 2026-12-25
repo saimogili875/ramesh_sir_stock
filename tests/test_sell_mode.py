@@ -280,7 +280,7 @@ def test_playwright_sell_mode_smoke(monkeypatch):
             page.fill("input[name='password']", TEST_ADMIN_PASS)
             page.click("button[type='submit']")
             page.wait_for_url(f"http://127.0.0.1:{port}/stocks")
-            page.click("#stock-show-all-btn")
+            page.evaluate("document.getElementById('stock-show-all-btn').click()")
             page.wait_for_function(
                 "document.getElementById('stock-tbody').textContent.includes('RELIANCE')"
             )

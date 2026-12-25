@@ -359,12 +359,12 @@ def test_playwright_stocks_smoke():
             assert page.locator("#stock-status-line").is_visible()
 
             # Open + Manual / CSV and click Load Sample Stocks
-            page.click("#stock-toggle-entry-btn")
+            page.evaluate("document.getElementById('stock-toggle-entry-btn').click()")
             page.click("#stock-sample-btn")
             page.wait_for_selector("#stock-tbody tr[data-key]", timeout=5000)
 
             # Click Show all classes and Shortlist
-            page.click("#stock-show-all-btn")
+            page.evaluate("document.getElementById('stock-show-all-btn').click()")
             page.click("#stock-apply-btn")
 
             browser.close()

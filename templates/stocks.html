@@ -5,26 +5,26 @@
 {% block content %}
 <section class="panel controls-panel">
   <div class="controls-grid">
-    <label class="field">
+    <label class="field hidden">
       <span>Search Stock</span>
       <input id="stock-search-input" type="text" placeholder="e.g. RELIANCE, TCS" />
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Stock</span>
       <select id="stock-select">
         <option value="ALL">All Stocks</option>
       </select>
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Expiry</span>
       <select id="stock-expiry-select">
         <option value="">Nearest expiry</option>
       </select>
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>
         Spot Price Override
         <a href="#" id="stock-reset-spot" class="small-text" style="margin-left:0.4rem;color:var(--primary);">Reset</a>
@@ -33,7 +33,7 @@
       <span id="stock-spot-hint" class="hint-text">Select one stock to use this</span>
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>
         Target Price
         <a href="#" id="stock-reset-target" class="small-text" style="margin-left:0.4rem;color:var(--primary);">Reset</a>
@@ -42,12 +42,12 @@
       <span id="stock-target-hint" class="hint-text">select one stock</span>
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Default move %</span>
-      <input id="stock-default-move" type="number" step="0.5" min="0" value="{{ default_move_pct }}" />
+      <input id="stock-default-move" type="number" step="0.5" min="0" value="15" />
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Target mode</span>
       <select id="stock-target-mode">
         <option value="fixed" selected>Fixed move from spot</option>
@@ -55,12 +55,12 @@
       </select>
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Extra move beyond BE %</span>
       <input id="stock-extra-move" type="number" step="0.5" min="0" value="{{ default_extra_move_pct }}" />
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Move source</span>
       <select id="stock-move-source">
         <option value="fixed" selected>Fixed %</option>
@@ -68,67 +68,29 @@
       </select>
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Max strike</span>
       <input id="stock-max-strike" type="number" step="50" placeholder="Optional" />
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Max cost (₹)</span>
       <input id="stock-max-cost" type="number" step="500" min="0" placeholder="Optional" />
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Min LTP (₹)</span>
-      <input id="stock-min-ltp" type="number" step="0.5" min="0" value="{{ default_min_ltp }}" />
+      <input id="stock-min-ltp" type="number" step="0.5" min="0" value="1" />
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Min OI</span>
-      <input id="stock-min-oi" type="number" step="100" min="0" value="{{ default_min_oi }}" />
+      <input id="stock-min-oi" type="number" step="100" min="0" value="0" />
     </label>
 
-    <label class="field">
+    <label class="field hidden">
       <span>Stale (min)</span>
-      <input id="stock-stale-min" type="number" step="1" min="0" value="{{ default_stale_minutes }}" />
-    </label>
-
-    <label class="field">
-      <span>BE Min %</span>
-      <input id="stock-be-min" type="number" step="0.5" min="0" value="{{ default_be_min }}" title="Minimum Break-Even % for SELL" />
-      <span class="hint-text">BE Min % is for SELL; BUY uses BE Max % if set</span>
-    </label>
-
-    <label class="field" id="stock-be-max-wrap" title="Max Break-Even % for BUY (BE Min % is for SELL)">
-      <span>BE Max % (BUY)</span>
-      <input id="stock-be-max" type="number" step="0.5" value="{{ default_be_max if default_be_max is not none else '' }}" placeholder="Optional" title="Max Break-Even % for BUY (BE Min % is for SELL)" />
-      <span class="hint-text">BE Min % applies to SELL</span>
-    </label>
-
-    <label class="field">
-      <span>ROI Min %</span>
-      <input id="stock-roi-min" type="number" step="0.5" value="{{ default_roi_min }}" />
-    </label>
-
-    <label class="field">
-      <span>Refresh</span>
-      <select id="stock-refresh-select">
-        <option value="1">1s</option>
-        <option value="2">2s</option>
-        <option value="5">5s</option>
-        <option value="10">10s</option>
-      </select>
-    </label>
-
-    <label class="field">
-      <span>Sort</span>
-      <select id="stock-sort-select">
-        <option value="classification">Class</option>
-        <option value="be_pct">BE %</option>
-        <option value="roi_pct">ROI %</option>
-        <option value="margin">Margin</option>
-        <option value="symbol">Stock</option>
-      </select>
+      <input id="stock-stale-min" type="number" step="1" min="0" value="15" />
     </label>
 
     <div class="field">
@@ -148,26 +110,64 @@
       </div>
     </div>
 
-    <label class="field" id="stock-sell-scenario-wrap">
+    <label class="field">
+      <span>BE Min %</span>
+      <input id="stock-be-min" type="number" step="0.5" min="0" value="{{ default_be_min }}" title="Minimum Break-Even % for SELL" />
+      <span class="hint-text">BE Min % is for SELL; BUY uses BE Max % if set</span>
+    </label>
+
+    <label class="field hidden" id="stock-be-max-wrap" title="Max Break-Even % for BUY (BE Min % is for SELL)">
+      <span>BE Max % (BUY)</span>
+      <input id="stock-be-max" type="number" step="0.5" value="" placeholder="Optional" title="Max Break-Even % for BUY (BE Min % is for SELL)" />
+      <span class="hint-text">BE Min % applies to SELL</span>
+    </label>
+
+    <label class="field">
+      <span>ROI Min %</span>
+      <input id="stock-roi-min" type="number" step="0.5" value="{{ default_roi_min }}" />
+    </label>
+
+    <label class="field hidden">
+      <span>Refresh</span>
+      <select id="stock-refresh-select">
+        <option value="1">1s</option>
+        <option value="2">2s</option>
+        <option value="5">5s</option>
+        <option value="10" selected>10s</option>
+      </select>
+    </label>
+
+    <label class="field hidden">
+      <span>Sort</span>
+      <select id="stock-sort-select">
+        <option value="classification">Class</option>
+        <option value="be_pct">BE %</option>
+        <option value="roi_pct">ROI %</option>
+        <option value="margin">Margin</option>
+        <option value="symbol">Stock</option>
+      </select>
+    </label>
+
+    <label class="field hidden" id="stock-sell-scenario-wrap">
       <span>SELL scenario</span>
       <select id="stock-sell-scenario-select">
-        <option value="flat" {{ 'selected' if default_sell_scenario == 'flat' else '' }}>Stays flat</option>
-        <option value="adverse" {{ 'selected' if default_sell_scenario == 'adverse' else '' }}>Adverse move</option>
+        <option value="flat" selected>Stays flat</option>
+        <option value="adverse">Adverse move</option>
       </select>
     </label>
 
     <div class="controls-actions" style="align-items:center;">
       <button id="stock-apply-btn" class="btn btn-primary" type="button">Shortlist</button>
-      <label class="small-text" style="display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;">
+      <label class="small-text hidden" style="display:none;align-items:center;gap:0.35rem;cursor:pointer;">
         <input id="stock-include-partial" type="checkbox" />
         Include PARTIAL
       </label>
-      <label class="small-text" style="display:inline-flex;align-items:center;gap:0.35rem;cursor:pointer;" title="Adds estimated brokerage and statutory fees to BUY cost">
-        <input id="stock-est-charges" type="checkbox" />
+      <label class="small-text hidden" style="display:none;align-items:center;gap:0.35rem;cursor:pointer;" title="Adds estimated brokerage and statutory fees to BUY cost">
+        <input id="stock-est-charges" type="checkbox" checked />
         Est. charges
       </label>
-      <button id="stock-show-all-btn" class="btn btn-secondary" type="button">Show all classes</button>
-      <button id="stock-toggle-entry-btn" class="btn btn-secondary" type="button">+ Manual / CSV</button>
+      <button id="stock-show-all-btn" class="btn btn-secondary hidden" type="button">Show all classes</button>
+      <button id="stock-toggle-entry-btn" class="btn btn-secondary hidden" type="button">+ Manual / CSV</button>
       <a id="stock-relogin-link" href="/auth/login" class="btn btn-secondary hidden" style="text-decoration:none;">Re-login Upstox</a>
     </div>
   </div>
@@ -254,7 +254,7 @@
 
 <section class="panel">
   <div class="table-toolbar">
-    <div class="chip-row" id="stock-class-chips">
+    <div class="chip-row hidden" id="stock-class-chips">
       <button type="button" class="chip" data-class="ALL">All</button>
       <button type="button" class="chip active" data-class="QUALIFIED">Qualified</button>
       <button type="button" class="chip" data-class="PARTIAL">Partial</button>

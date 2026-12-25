@@ -87,7 +87,7 @@
   if (savedRefresh && ["1", "2", "5", "10"].includes(savedRefresh)) {
     refreshSelect.value = savedRefresh;
   } else {
-    refreshSelect.value = "1";
+    refreshSelect.value = "10";
   }
 
   function getRefreshInterval() {
@@ -415,14 +415,10 @@
         : "—";
     setCellText(cells[11], netProfText, netProfClass);
 
-    // 12: Cost / Margin + lot size subtitle + est. charges + tooltip (XSS-safe)
+    // 12: Cost / Margin (always LTP * lot for BUY without charges added; blocked margin for SELL)
     let marginText = "—";
     if (row.margin !== null && row.margin !== undefined) {
-      const displayVal =
-        selectedSide === "BUY" && row.total_cost_with_charges !== null && row.total_cost_with_charges !== undefined
-          ? row.total_cost_with_charges
-          : row.margin;
-      marginText = "₹" + fmtNum(displayVal, 2);
+      marginText = "₹" + fmtNum(row.margin, 2);
     } else if (selectedSide === "SELL") {
       marginText =
         row.no_data_reason === "margin pending"
@@ -561,9 +557,6 @@
     throttledBadge.classList.toggle("hidden", !data.throttled);
 
     const isSell = (data.side || selectedSide) === "SELL";
-    if (beMaxWrap) {
-      beMaxWrap.classList.toggle("hidden", isSell);
-    }
     if (thRoi) {
       thRoi.textContent = isSell ? "ROI % (on margin)" : "ROI % @ target";
       thRoi.title = isSell

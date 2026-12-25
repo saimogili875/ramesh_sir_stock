@@ -353,3 +353,103 @@ def test_be_max_buy_filter_and_badge_tooltip(client: TestClient):
     by_strike = {r["strike"]: r["classification"] for r in res["rows"]}
     assert by_strike[4200.0] == "QUALIFIED"
     assert by_strike[4500.0] == "PARTIAL"
+
+
+def test_simplified_screener_formulas_and_reverification(client: TestClient, monkeypatch):
+    from helpers import complete_upstox_oauth
+
+    # Verify simplified UI defaults on /stocks
+    page_html = client.get("/stocks").text
+    assert 'id="stock-est-charges" type="checkbox" checked' in page_html
+    assert '<option value="10" selected>10s</option>' in page_html
+
+    # Seed S=1000, P=20, L=500, CE K=1090, PE K=910
+    client.post(
+        "/api/stocks/manual",
+        json=[
+            {
+                "symbol": "TESTSTK",
+                "expiry": "2026-12-31",
+                "strike": 1090,
+                "option_type": "CE",
+                "ltp": 20.0,
+                "spot_price": 1000.0,
+                "lot_size": 500,
+                "instrument_key": "NSE_FO|TEST_CE",
+            },
+            {
+                "symbol": "TESTSTK",
+                "expiry": "2026-12-31",
+                "strike": 910,
+                "option_type": "PE",
+                "ltp": 20.0,
+                "spot_price": 1000.0,
+                "lot_size": 500,
+                "instrument_key": "NSE_FO|TEST_PE",
+            },
+        ],
+    )
+
+    # BUY: fixed 15% move, include_charges=true, QUALIFIED only
+    buy_res = client.get(
+        "/api/stocks/options",
+        params={
+            "side": "BUY",
+            "be_min": 10,
+            "roi_min": 6,
+            "default_move_pct": 15,
+            "target_mode": "fixed",
+            "include_charges": "true",
+            "classification": "QUALIFIED",
+        },
+    ).json()
+    assert len(buy_res["rows"]) == 2
+    for row in buy_res["rows"]:
+        assert row["be_pct"] == 11.0
+        assert row["roi_pct"] == 200.0
+        assert row["profit_at_target"] == 20000.0
+        assert row["margin"] == 10000.0  # Cost = LTP * lot without charges added
+        assert row["net_profit"] == 19920.0
+        assert row["net_roi_pct"] == 199.2
+        assert row["classification"] == "QUALIFIED"
+        # Reverify V = P * (1 + ROI/100)
+        from app.calc import value_at_target
+        v = value_at_target(row["option_type"], row["strike"], row["target_used"])
+        assert v == pytest.approx(row["ltp"] * (1.0 + row["roi_pct"] / 100.0), abs=1e-6)
+
+    # SELL: mocked margin=150000, flat scenario (target=1000), include_charges=true
+    async def fake_exchange(code: str):
+        return "tok-verify"
+
+    monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
+    complete_upstox_oauth(client, code="abc")
+    monkeypatch.setattr(main_module, "is_market_open", lambda: True)
+
+    async def fake_margins(token: str, items: list[tuple[str, int]]):
+        return {k: 150000.0 for k, _ in items}
+
+    monkeypatch.setattr(main_module, "fetch_sell_margins", fake_margins)
+    sell_res = client.get(
+        "/api/stocks/options",
+        params={
+            "side": "SELL",
+            "be_min": 10,
+            "roi_min": 6,
+            "sell_scenario": "flat",
+            "include_charges": "true",
+            "classification": "QUALIFIED",
+        },
+    ).json()
+    assert len(sell_res["rows"]) == 2
+    for row in sell_res["rows"]:
+        assert row["be_pct"] == 11.0
+        assert row["roi_pct"] == 6.67
+        assert row["profit_at_target"] == 10000.0
+        assert row["margin"] == 150000.0
+        assert row["net_profit"] == 9970.0
+        assert row["net_roi_pct"] == 6.65
+        assert row["classification"] == "QUALIFIED"
+        # Reverify V = P - profit / L
+        from app.calc import value_at_target
+        v = value_at_target(row["option_type"], row["strike"], row["target_used"])
+        assert v == pytest.approx(row["ltp"] - row["profit_at_target"] / row["lot_size"], abs=1e-6)
