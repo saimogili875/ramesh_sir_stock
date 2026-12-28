@@ -755,7 +755,7 @@
           : `Needs Upstox margin (${row.no_data_reason || "unavailable"})`;
     }
     if (cells[12].className !== "num") cells[12].className = "num";
-    const marginKey = `${marginText}|${row.lot_size}|${row.est_charges}`;
+    const marginKey = `${marginText}|${row.lot_size}|${row.est_charges}|${row.loss_if_worthless}`;
     setCompositeCell(
       cells[12],
       marginKey,
@@ -772,6 +772,12 @@
               ? `lot ${fmtInt(row.lot_size)} (+₹${fmtNum(row.est_charges, 2)} est.)`
               : `lot ${fmtInt(row.lot_size)}`;
           cells[12].appendChild(lotSub);
+        }
+        if (selectedSide === "BUY" && row.loss_if_worthless !== null && row.loss_if_worthless !== undefined) {
+          const lossSub = document.createElement("div");
+          lossSub.className = "muted small-text";
+          lossSub.textContent = `Loss if expires worthless: ₹${fmtNum(row.loss_if_worthless, 2)}`;
+          cells[12].appendChild(lossSub);
         }
         if (row.margin_fetched_at) {
           const tsSub = document.createElement("div");
@@ -932,6 +938,7 @@
     let bestProfitRow = null;
     let bestProfitVal = -Infinity;
     for (const r of rows) {
+      if (r.is_old || r.roi_warn) continue;
       if (r.roi_pct !== null && r.roi_pct !== undefined) {
         if (!bestRoiRow || r.roi_pct > bestRoiRow.roi_pct) bestRoiRow = r;
       }

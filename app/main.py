@@ -53,7 +53,7 @@ from app.calc import (
 )
 from app.config import settings
 from app.database import get_db, init_db, log_db_error
-from app.market_hours import MARKET_CLOSE_TIME, MARKET_OPEN_TIME, NSE_HOLIDAYS, is_market_open, market_status_label
+from app.market_hours import MARKET_CLOSE_TIME, MARKET_OPEN_TIME, NSE_HOLIDAYS, is_market_open, is_price_old, market_status_label
 from app.models import (
     AlertEvent,
     AlertRule,
@@ -1352,7 +1352,15 @@ async def waha_webhook(request: Request, db: Session = Depends(get_db)):
         return {"status": "ignored", "reason": "own_message"}
 
     sender = msg.get("from") or ""
-    if not is_owner_sender(sender):
+    key_obj = (msg.get("_data") or {}).get("key") or {}
+    alt_sender = (
+        key_obj.get("remoteJidAlt")
+        or key_obj.get("senderPn")
+        or msg.get("participant")
+        or ""
+    )
+    if not (is_owner_sender(sender) or is_owner_sender(alt_sender)):
+        logger.info("WAHA webhook ignored wrong_sender from=%s alt=%s", sender, alt_sender)
         return {"status": "ignored", "reason": "wrong_sender"}
 
     msg_id = str(msg.get("id") or "").strip()
@@ -1363,12 +1371,13 @@ async def waha_webhook(request: Request, db: Session = Depends(get_db)):
     if not body_text:
         return {"status": "ignored", "reason": "empty_body"}
 
+    reply_target = alt_sender if is_owner_sender(alt_sender) else sender
     reply = await handle_chat_message(
         db,
-        channel_key=f"whatsapp:{sender}",
+        channel_key=f"whatsapp:{reply_target}",
         text=body_text,
     )
-    await send_waha_text(reply, chat_id=sender)
+    await send_waha_text(reply, chat_id=reply_target)
     return {"status": "ok", "reply": reply}
 
 
@@ -2264,6 +2273,8 @@ def _compute_best_kpis(
     best_net_profit_label: Optional[str] = None
 
     for row in rows:
+        if row.is_old or row.roi_warn:
+            continue
         strike_str = str(int(row.strike)) if row.strike == int(row.strike) else str(row.strike)
         label = f"{row.symbol} {strike_str} {row.option_type}"
         roi_val = row.net_roi_pct if row.net_roi_pct is not None else row.roi_pct
@@ -2446,9 +2457,18 @@ def _build_stock_options_response(
         thin_edge = False
         est_charges_val: Optional[float] = None
         total_cost_charges: Optional[float] = None
+        loss_if_worthless_val: Optional[float] = None
         profit_val: Optional[float] = None
         net_profit_val: Optional[float] = None
         net_roi_val: Optional[float] = None
+
+        updated_utc = (
+            r.updated_at.replace(tzinfo=timezone.utc)
+            if r.updated_at.tzinfo is None
+            else r.updated_at.astimezone(timezone.utc)
+        )
+        age_sec = round(max(0.0, (now_utc - updated_utc).total_seconds()), 1)
+        is_old_flag = is_price_old(updated_utc, now=now_utc, stale_minutes=stale_minutes)
 
         if r.lot_size is None or r.lot_size <= 0:
             if max_cost is not None:
@@ -2491,6 +2511,15 @@ def _build_stock_options_response(
                 if (r.ltp is not None and r.lot_size is not None and r.lot_size > 0)
                 else None
             )
+            if norm_side == "BUY" and premium_amount is not None:
+                entry_chg_only = estimate_roundtrip_charges(
+                    premium_amount,
+                    0.0,
+                    brokerage_per_order=settings.charges_brokerage_per_order,
+                    rate_pct=settings.charges_rate_pct,
+                )
+                if entry_chg_only is not None:
+                    loss_if_worthless_val = round(premium_amount + entry_chg_only, 2)
             if include_charges and premium_amount is not None and premium_amount > 0:
                 exit_amt = (
                     (metrics["value_at_target"] * r.lot_size)
@@ -2546,21 +2575,14 @@ def _build_stock_options_response(
             if norm_target_mode == "fixed" and norm_side == "BUY" and is_thin_edge(b_pct_raw, move_pct_used):
                 thin_edge = True
 
+            if cls == "QUALIFIED" and (is_old_flag or roi_warn):
+                cls = "PARTIAL"
+
         if cls == "QUALIFIED" and price_quality == "OK":
             prev = qualified_best_roi.get(r.symbol)
             score = roi_val if roi_val is not None else -1e9
             if prev is None or score > prev:
                 qualified_best_roi[r.symbol] = score
-
-        updated_utc = (
-            r.updated_at.replace(tzinfo=timezone.utc)
-            if r.updated_at.tzinfo is None
-            else r.updated_at.astimezone(timezone.utc)
-        )
-        age_sec = round(max(0.0, (now_utc - updated_utc).total_seconds()), 1)
-        today_ist = datetime.now(IST).date()
-        age_limit_sec = (stale_minutes * 60) if stale_minutes > 0 else (15 * 60)
-        is_old_flag = (updated_utc.astimezone(IST).date() < today_ist) or (age_sec > age_limit_sec)
 
         counts[cls] = counts.get(cls, 0) + 1
         computed_rows.append(
@@ -2595,6 +2617,7 @@ def _build_stock_options_response(
                 last_trade_time=ltt_utc.strftime("%Y-%m-%dT%H:%M:%SZ") if ltt_utc else None,
                 est_charges=est_charges_val,
                 total_cost_with_charges=total_cost_charges,
+                loss_if_worthless=loss_if_worthless_val,
                 net_profit=net_profit_val,
                 net_roi_pct=net_roi_val,
                 move_pct_used=move_pct_used,
@@ -2628,11 +2651,9 @@ def _build_stock_options_response(
         computed_rows.sort(
             key=lambda row: (
                 _CLASSIFICATION_RANK.get(row.classification, 3),
-                -(
-                    row.net_roi_pct
-                    if row.net_roi_pct is not None
-                    else (row.roi_pct if row.roi_pct is not None else -1e9)
-                ),
+                1 if row.is_old else 0,
+                -(row.volume if row.volume is not None else -1),
+                -(row.oi if row.oi is not None else -1),
                 row.symbol,
                 row.expiry,
                 row.strike,
@@ -3069,6 +3090,18 @@ async def _build_stock_historical_response(
             net_roi_raw = net_prof_raw / margin_val * 100.0
             net_roi = round(net_roi_raw, 2)
 
+        loss_worthless = None
+        if norm_side == "BUY":
+            entry_chg_only = estimate_roundtrip_charges(
+                entry_amount=p_close * eff_lot_size,
+                exit_amount=0.0,
+                brokerage_per_order=settings.charges_brokerage_per_order,
+                rate_pct=settings.charges_rate_pct,
+            )
+            if entry_chg_only is not None:
+                loss_worthless = round(p_close * eff_lot_size + entry_chg_only, 2)
+
+        roi_warn_hist = bool(metrics["roi_pct"] is not None and metrics["roi_pct"] > settings.roi_warn_pct)
         classify_roi = net_roi_raw if (include_charges and net_roi_raw is not None) else roi_raw
         cls_label = classify_option(
             be_pct=be_pct_raw,
@@ -3078,6 +3111,8 @@ async def _build_stock_historical_response(
             side=norm_side,
             be_max=be_max,
         )
+        if cls_label == "QUALIFIED" and roi_warn_hist:
+            cls_label = "PARTIAL"
         computed_rows.append(
             StockOptionRowComputed(
                 id=b.id,
@@ -3101,6 +3136,7 @@ async def _build_stock_historical_response(
                 classification=cls_label,
                 est_charges=est_ch,
                 total_cost_with_charges=total_cost,
+                loss_if_worthless=loss_worthless,
                 net_profit=net_prof,
                 net_roi_pct=net_roi,
                 target_used=round(row_target, 2),

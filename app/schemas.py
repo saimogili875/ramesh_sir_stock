@@ -162,6 +162,7 @@ class StockOptionRowComputed(BaseModel):
     last_trade_time: Optional[str] = None
     est_charges: Optional[float] = None
     total_cost_with_charges: Optional[float] = None
+    loss_if_worthless: Optional[float] = None
     net_profit: Optional[float] = None
     net_roi_pct: Optional[float] = None
     move_pct_used: Optional[float] = None

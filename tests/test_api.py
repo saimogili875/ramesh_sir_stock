@@ -322,7 +322,7 @@ def test_stocks_screener_page_and_api(client: TestClient):
                 "expiry": "2026-12-31",
                 "strike": 1400,
                 "option_type": "CE",
-                "ltp": 45.0,
+                "ltp": 55.0,
                 "spot_price": 1280.0,
                 "lot_size": 500,
             },
@@ -357,7 +357,7 @@ def test_stocks_screener_page_and_api(client: TestClient):
     data = resp.json()
     assert [r["classification"] for r in data["rows"]] == ["QUALIFIED", "REJECTED"]
     assert data["rows"][0]["symbol"] == "RELIANCE"
-    assert data["rows"][0]["margin"] == 22500.0
+    assert data["rows"][0]["margin"] == 27500.0
     assert data["rows"][0]["updated_at"].endswith("Z")
     assert data["counts"] == {"QUALIFIED": 1, "PARTIAL": 0, "REJECTED": 1, "NO DATA": 0}
 

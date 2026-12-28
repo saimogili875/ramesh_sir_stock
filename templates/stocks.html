@@ -129,6 +129,16 @@
       <input id="stock-roi-min" type="number" step="0.5" value="{{ default_roi_min }}" />
     </label>
 
+    <label class="field">
+      <span>Min LTP (₹)</span>
+      <input id="stock-min-ltp" type="number" step="0.5" min="0" value="{{ default_min_ltp|default(1) }}" />
+    </label>
+
+    <label class="field">
+      <span>Min OI</span>
+      <input id="stock-min-oi" type="number" step="100" min="0" value="{{ default_min_oi|default(0) }}" />
+    </label>
+
     <label class="field hidden">
       <span>Sort</span>
       <select id="stock-sort-select">
@@ -174,14 +184,6 @@
       <label class="field">
         <span>Index Move %</span>
         <input id="stock-index-move" type="number" step="0.5" min="0" value="{{ default_index_move_pct|default(5) }}" />
-      </label>
-      <label class="field">
-        <span>Min LTP (₹)</span>
-        <input id="stock-min-ltp" type="number" step="0.5" min="0" value="{{ default_min_ltp|default(1) }}" />
-      </label>
-      <label class="field">
-        <span>Min OI</span>
-        <input id="stock-min-oi" type="number" step="100" min="0" value="{{ default_min_oi|default(0) }}" />
       </label>
       <label class="field">
         <span>Screen refresh</span>

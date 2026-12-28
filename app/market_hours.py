@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -44,3 +44,57 @@ def is_market_open(now: Optional[datetime] = None) -> bool:
 def market_status_label(now: Optional[datetime] = None) -> str:
     """Return human-readable market status label."""
     return "Market Open" if is_market_open(now) else "Market Closed"
+
+
+def is_trading_day(d: date) -> bool:
+    """Return True if d is a Mon-Fri NSE F&O trading day."""
+    return d.weekday() < 5 and d not in NSE_HOLIDAYS
+
+
+def last_trading_session_date(now: Optional[datetime] = None) -> date:
+    """Return the most recent NSE trading session date (today if >= close, else prior trading day)."""
+    current = (
+        (now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now).astimezone(IST)
+        if now is not None
+        else datetime.now(IST)
+    )
+    d = current.date()
+    if is_trading_day(d) and current.time() >= MARKET_OPEN_TIME:
+        return d
+    d = d - timedelta(days=1)
+    while not is_trading_day(d):
+        d = d - timedelta(days=1)
+    return d
+
+
+def is_price_old(
+    updated_at: datetime,
+    now: Optional[datetime] = None,
+    stale_minutes: int = 15,
+) -> bool:
+    """Return True if saved price is old.
+
+    - During market hours: old if from an earlier date or older than stale_minutes (default 15).
+    - When market is closed: prices from the last trading session are NOT old; older sessions stay old.
+    """
+    now_utc = (
+        (now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc))
+        if now is not None
+        else datetime.now(timezone.utc)
+    )
+    upd_utc = (
+        updated_at.replace(tzinfo=timezone.utc)
+        if updated_at.tzinfo is None
+        else updated_at.astimezone(timezone.utc)
+    )
+    now_ist = now_utc.astimezone(IST)
+    upd_ist = upd_utc.astimezone(IST)
+
+    if is_market_open(now_ist):
+        if upd_ist.date() < now_ist.date():
+            return True
+        limit_min = stale_minutes if stale_minutes > 0 else 15
+        return (now_utc - upd_utc) > timedelta(minutes=limit_min)
+
+    last_sess = last_trading_session_date(now_ist)
+    return upd_ist.date() < last_sess

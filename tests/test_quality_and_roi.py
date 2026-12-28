@@ -58,7 +58,7 @@ def test_suspect_price_below_intrinsic_excluded_from_qualified(client: TestClien
         "/api/stocks/manual",
         json=[
             {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1120, "option_type": "CE", "ltp": 17.65, "spot_price": 1272.0, "lot_size": 500},
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1450, "option_type": "CE", "ltp": 35.0, "spot_price": 1272.0, "lot_size": 500},
+            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1450, "option_type": "CE", "ltp": 40.0, "spot_price": 1272.0, "lot_size": 500},
         ],
     )
     res = client.get(
@@ -119,7 +119,7 @@ def test_hot_tier_capped_at_hot_max_stocks(client: TestClient, monkeypatch):
         for i in range(6)
     ]
     client.post("/api/stocks/manual", json=rows)
-    res = client.get("/api/stocks/options", params={"classification": "ALL", "default_move_pct": 25}).json()
+    res = client.get("/api/stocks/options", params={"classification": "ALL", "default_move_pct": 20}).json()
     assert res["counts"]["QUALIFIED"] == 6
     assert len(stock_poller.qualified_symbols) == 3
     assert res["hot_count"] <= 3
@@ -340,18 +340,18 @@ def test_be_max_buy_filter_and_badge_tooltip(client: TestClient):
     client.post(
         "/api/stocks/manual",
         json=[
-            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4200, "option_type": "CE", "ltp": 50.0, "spot_price": 4000.0, "lot_size": 175},
+            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4300, "option_type": "CE", "ltp": 100.0, "spot_price": 4000.0, "lot_size": 175},
             {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4500, "option_type": "CE", "ltp": 30.0, "spot_price": 4000.0, "lot_size": 175},
         ],
     )
-    # 4200 CE: BE=4250, BE%=6.25% <= be_max(8.0) -> QUALIFIED
-    # 4500 CE: BE=4530, BE%=13.25% > be_max(8.0) -> PARTIAL
+    # 4300 CE: BE=4400, BE%=10.0% <= be_max(11.0), ROI=200% <= 300% -> QUALIFIED
+    # 4500 CE: BE=4530, BE%=13.25% > be_max(11.0), ROI=233.33% >= 6% -> PARTIAL
     res = client.get(
         "/api/stocks/options",
-        params={"symbol": "TCS", "side": "BUY", "be_max": 8.0, "default_move_pct": 20, "classification": "ALL"},
+        params={"symbol": "TCS", "side": "BUY", "be_max": 11.0, "default_move_pct": 15, "classification": "ALL"},
     ).json()
     by_strike = {r["strike"]: r["classification"] for r in res["rows"]}
-    assert by_strike[4200.0] == "QUALIFIED"
+    assert by_strike[4300.0] == "QUALIFIED"
     assert by_strike[4500.0] == "PARTIAL"
 
 

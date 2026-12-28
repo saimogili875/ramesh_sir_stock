@@ -46,7 +46,7 @@ def test_is_old_flag_and_missing_values_never_guessed():
         today = datetime.now(IST).date()
         exp = (today + timedelta(days=7)).isoformat()
         now_utc = datetime.now(timezone.utc)
-        old_utc = now_utc - timedelta(minutes=30)
+        old_utc = now_utc - timedelta(days=5)
 
         u = StockUniverse(expiries=[exp], nearest_expiry=exp)
         u.stocks["INFY"] = StockUniverseEntry(
@@ -133,7 +133,7 @@ def test_playwright_freshness_time_no_data_and_filter_persistence():
 
     today = datetime.now(IST).date()
     exp = (today + timedelta(days=7)).isoformat()
-    old_utc = datetime.now(timezone.utc) - timedelta(hours=2)
+    old_utc = datetime.now(timezone.utc) - timedelta(days=5)
 
     u = StockUniverse(expiries=[exp], nearest_expiry=exp)
     u.stocks["TCS"] = StockUniverseEntry(

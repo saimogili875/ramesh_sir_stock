@@ -59,6 +59,8 @@ def _setup_universe_and_db(SessionLocal, symbols_specs):
                     ltp=spec["ltp"],
                     spot_price=spec["spot"],
                     lot_size=lot,
+                    oi=spec.get("oi", 100),
+                    volume=spec.get("volume", 100),
                     instrument_key=key,
                     source="upstox",
                     updated_at=now_utc,
@@ -85,21 +87,21 @@ def test_best_cards_computed_across_all_pages_and_default_sort():
     orig_universe = stock_poller.universe
     try:
         # AAA: spot=1000, K=1090, LTP=20, lot=500 -> BUY target=1150, V=60, gross ROI=200%, profit=20000
-        # ZZZ: spot=1000, K=1060, LTP=10, lot=500 -> BUY target=1150, V=90, gross ROI=800%, profit=40000
+        # ZZZ: spot=1000, K=1070, LTP=25, lot=1000 -> BUY target=1150, V=80, gross ROI=220% (<=300%), profit=55000, high volume
         u, exp = _setup_universe_and_db(
             SessionLocal,
             [
-                {"symbol": "AAA", "lot_size": 500, "strike": 1090.0, "ltp": 20.0, "spot": 1000.0},
-                {"symbol": "ZZZ", "lot_size": 1000, "strike": 1060.0, "ltp": 10.0, "spot": 1000.0},
-                # BBB is PARTIAL (BE % = 6.5 < 7): spot=1000, K=1045, LTP=20 -> BE=1065 -> ROI=425% < 800%
-                {"symbol": "BBB", "lot_size": 500, "strike": 1045.0, "ltp": 20.0, "spot": 1000.0},
+                {"symbol": "AAA", "lot_size": 500, "strike": 1090.0, "ltp": 20.0, "spot": 1000.0, "volume": 100, "oi": 100},
+                {"symbol": "ZZZ", "lot_size": 1000, "strike": 1070.0, "ltp": 25.0, "spot": 1000.0, "volume": 5000, "oi": 5000},
+                # BBB is PARTIAL (BE % = 6.5 < 7): spot=1000, K=1045, LTP=20 -> BE=1065
+                {"symbol": "BBB", "lot_size": 500, "strike": 1045.0, "ltp": 20.0, "spot": 1000.0, "volume": 10, "oi": 10},
             ],
         )
         stock_poller.universe = u
 
         client = TestClient(app)
         authenticate_client(client)
-        # Request page 1 with page_size=1, sort=roi_pct ASC? No, default sort=classification -> ZZZ first (QUALIFIED, highest net ROI)
+        # Request page 1 with page_size=1, default sort=classification -> ZZZ first (QUALIFIED, highest volume/OI)
         res = client.get(
             f"/api/stocks/options?expiry={exp}&side=BUY&be_min=7&roi_min=6&include_charges=true&page=1&page_size=1"
         )
@@ -107,10 +109,9 @@ def test_best_cards_computed_across_all_pages_and_default_sort():
         data = res.json()
         assert data["total_rows"] == 3
         assert len(data["rows"]) == 1
-        # Default sort: QUALIFIED first, then net ROI high to low -> ZZZ is first
         assert data["rows"][0]["symbol"] == "ZZZ"
-        assert data["best_roi_label"] == "ZZZ 1060 CE"
-        assert data["best_net_profit_label"] == "ZZZ 1060 CE"
+        assert data["best_roi_label"] == "ZZZ 1070 CE"
+        assert data["best_net_profit_label"] == "ZZZ 1070 CE"
 
         # Now sort by symbol so AAA is on page 1 while ZZZ is on page 3; cards must still show ZZZ
         res_sym = client.get(
@@ -119,8 +120,8 @@ def test_best_cards_computed_across_all_pages_and_default_sort():
         assert res_sym.status_code == 200
         data_sym = res_sym.json()
         assert data_sym["rows"][0]["symbol"] == "AAA"
-        assert data_sym["best_roi_label"] == "ZZZ 1060 CE"
-        assert data_sym["best_net_profit_label"] == "ZZZ 1060 CE"
+        assert data_sym["best_roi_label"] == "ZZZ 1070 CE"
+        assert data_sym["best_net_profit_label"] == "ZZZ 1070 CE"
         assert data_sym["best_roi_pct"] == data["rows"][0]["net_roi_pct"]
         assert data_sym["best_net_profit"] == data["rows"][0]["net_profit"]
     finally:
