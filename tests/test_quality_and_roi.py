@@ -306,6 +306,11 @@ def test_data_incomplete_and_poller_exception_recording(client: TestClient, monk
         expiries=["2026-12-31"],
         nearest_expiry="2026-12-31",
     )
+    # Keep the background loop from overwriting the poller state under test
+    async def idle_tick(db, now, next_nifty_at, next_stocks_at):
+        return next_nifty_at, next_stocks_at
+
+    monkeypatch.setattr(main_module, "_run_poller_tick", idle_tick)
     stock_poller.visible_symbols = {"TCS"}
     monkeypatch.setattr(main_module, "is_market_open", lambda: True)
     monkeypatch.setattr(main_module, "get_token_status", lambda db: {"token": "tok", "needs_relogin": False, "mode": "analytics"})

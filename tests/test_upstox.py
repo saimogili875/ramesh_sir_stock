@@ -219,20 +219,17 @@ def test_two_ws_clients_cause_only_one_upstox_fetch_per_poll_cycle(client: TestC
 
     monkeypatch.setattr(main_module, "fetch_option_chain", fake_fetch)
 
-    # Run one shared poll cycle while two WebSocket clients are connected
-    db = main_module._open_db_session()
-    try:
-        asyncio.run(poll_upstox_once(db))
-    finally:
-        main_module._close_db_session(db)
-
+    # The background poller starts fetching once a client connects
     with client.websocket_connect("/ws/options?interval=1") as ws1:
         with client.websocket_connect("/ws/options?interval=1") as ws2:
-            m1 = ws1.receive_json()
-            m2 = ws2.receive_json()
-            assert len(m1["rows"]) == 2
-            assert len(m2["rows"]) == 2
-            assert m1["last_fetch_time"] is not None
+            for ws in (ws1, ws2):
+                msg = ws.receive_json()
+                for _ in range(3):
+                    if msg["rows"]:
+                        break
+                    msg = ws.receive_json()
+                assert len(msg["rows"]) == 2
+                assert msg["last_fetch_time"] is not None
 
     assert fetch_calls == 1
     status = client.get("/api/status").json()
@@ -296,6 +293,11 @@ def test_relogin_flags_reset_on_oauth_and_analytics_save(client: TestClient, mon
     async def fake_exchange(code: str):
         return "fresh-daily-tok"
 
+    # Keep the background loop from overwriting the poller state under test
+    async def idle_tick(db, now, next_nifty_at, next_stocks_at):
+        return next_nifty_at, next_stocks_at
+
+    monkeypatch.setattr(main_module, "_run_poller_tick", idle_tick)
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
     complete_upstox_oauth(client, code="ok")
     assert main_module.poller.needs_relogin is False
