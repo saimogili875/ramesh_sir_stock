@@ -3396,7 +3396,13 @@ async def _build_stock_options_response_with_margins(
                 stock_poller.margin_fetched = 0
                 stock_poller.margin_total = margin_total
                 try:
+                    loop = asyncio.get_running_loop()
+                    # Don't hold the Sell view: the rest load on later refreshes
+                    deadline = loop.time() + 6.0
                     for i in range(0, len(items), 20):
+                        if loop.time() >= deadline:
+                            margin_reason = "Margins still loading"
+                            break
                         batch = items[i : i + 20]
                         batch_res = await fetch_sell_margins(status["token"], batch)
                         span_margins.update(batch_res)

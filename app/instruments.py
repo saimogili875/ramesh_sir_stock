@@ -176,6 +176,12 @@ def parse_nse_instruments(
     sorted_expiries = sorted(all_expiries)
     ref_today = today_ist or datetime.now(IST).strftime("%Y-%m-%d")
     future_expiries = [e for e in sorted_expiries if e >= ref_today]
+    # Default to an expiry that company stocks trade, so weekly index expiries don't hide them
+    index_symbols = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
+    stock_expiries = {
+        exp for sym, entry in stocks.items() if sym not in index_symbols for exp in entry.contracts_by_expiry
+    }
+    future_expiries = [e for e in future_expiries if e in stock_expiries] or future_expiries
     nearest_expiry = future_expiries[0] if future_expiries else (sorted_expiries[0] if sorted_expiries else None)
 
     return StockUniverse(

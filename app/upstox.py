@@ -378,11 +378,19 @@ async def fetch_ltp_batch(
     try:
         for batch in chunk_keys(unique_keys, max_size=500):
             record_upstox_call()
-            resp = await http.get(
-                UPSTOX_LTP_URL,
-                params={"instrument_key": ",".join(batch)},
-                headers=headers,
-            )
+            for attempt in (1, 2):
+                try:
+                    resp = await http.get(
+                        UPSTOX_LTP_URL,
+                        params={"instrument_key": ",".join(batch)},
+                        headers=headers,
+                    )
+                    break
+                except httpx.TransportError:
+                    # One retry for a timeout or dropped connection
+                    if attempt == 2:
+                        raise
+                    record_upstox_call()
             payload = _handle_upstox_response(resp)
             data = payload.get("data") or {}
             for dict_key, item in data.items():
@@ -398,7 +406,7 @@ async def fetch_ltp_batch(
                     results[dict_key] = float(ltp_raw)
         return results
     except httpx.HTTPError as exc:
-        raise UpstoxError(f"Network error fetching LTP batch: {exc}") from exc
+        raise UpstoxError(f"Network error fetching LTP batch: {type(exc).__name__} {exc}") from exc
     finally:
         if owns_client:
             await http.aclose()

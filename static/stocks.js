@@ -1191,14 +1191,19 @@
     reportVisibleSymbols(data.rows);
   }
 
+  let progressTimer = null;
+  let loadSeq = 0;
+
   async function loadStocks(isFilterChange = false) {
+    const seq = ++loadSeq;
     clearAlert();
     if (tbody && isFilterChange) tbody.classList.add("tbody-fading");
     const skelTimer = isFilterChange
       ? setTimeout(() => renderSkeleton(true), 120)
       : null;
     if (!isFilterChange) renderSkeleton(false);
-    let progressTimer = null;
+    // Only one status poll at a time, even if loads overlap
+    if (progressTimer) clearInterval(progressTimer);
     if (selectedSide === "SELL") {
       shortlistLine.textContent = "Fetching margin...";
       progressTimer = setInterval(async () => {
@@ -1213,7 +1218,7 @@
         } catch {
           // Ignore progress poll errors
         }
-      }, 400);
+      }, 2000);
     }
     try {
       const qs = buildQuery(false);
@@ -1223,11 +1228,14 @@
         throw new Error(err.detail || "Failed to load stock options.");
       }
       const data = await resp.json();
+      // A newer load (e.g. Buy/Sell switch) has started: drop this late response
+      if (seq !== loadSeq) return;
       applyPayload(data);
     } catch (err) {
-      showAlert(err.message);
+      if (seq === loadSeq) showAlert(err.message);
     } finally {
       if (skelTimer) clearTimeout(skelTimer);
+      if (seq !== loadSeq) return;
       if (tbody) tbody.classList.remove("tbody-fading");
       if (progressTimer) clearInterval(progressTimer);
     }
