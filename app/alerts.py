@@ -98,7 +98,9 @@ def evaluate_investment_alerts(
 
     # 2. Target hit (BUY: price >= target; SELL: price <= target)
     if cur_price is not None and rule.target_price is not None:
-        hit = cur_price >= rule.target_price if inv.side == "BUY" else cur_price <= rule.target_price
+        # On the stock price, a bought PE (or sold CE) gains when the stock falls
+        gains_up = inv.side == "BUY" if src != "STOCK" else (inv.side == "BUY") == (inv.option_type == "CE")
+        hit = cur_price >= rule.target_price if gains_up else cur_price <= rule.target_price
         if hit:
             key = f"INV:{inv.id}:TARGET_HIT:{rule.target_price}:{src}"
             msg = f"Target hit: {label} {src.lower()} price ₹{cur_price:.2f} reached ₹{rule.target_price:.2f}"
@@ -106,7 +108,8 @@ def evaluate_investment_alerts(
 
     # 3. Stop-loss hit (BUY: price <= SL; SELL: price >= SL)
     if cur_price is not None and rule.stop_loss_price is not None:
-        sl_hit = cur_price <= rule.stop_loss_price if inv.side == "BUY" else cur_price >= rule.stop_loss_price
+        gains_up = inv.side == "BUY" if src != "STOCK" else (inv.side == "BUY") == (inv.option_type == "CE")
+        sl_hit = cur_price <= rule.stop_loss_price if gains_up else cur_price >= rule.stop_loss_price
         if sl_hit:
             key = f"INV:{inv.id}:STOP_LOSS:{rule.stop_loss_price}:{src}"
             msg = f"Stop-loss hit: {label} {src.lower()} price ₹{cur_price:.2f} crossed ₹{rule.stop_loss_price:.2f}"

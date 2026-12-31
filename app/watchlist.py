@@ -300,13 +300,15 @@ async def _backfill_watchlist_snapshots(
         expected_dates = trading_dates_between(item.added_date, end_bound)
         if not expected_dates:
             continue
-        existing_dates = set(
-            db.execute(
-                select(WatchlistSnapshot.date).where(
-                    WatchlistSnapshot.watchlist_item_id == item.id
-                )
-            ).scalars().all()
-        )
+        saved = {
+            row.date: row
+            for row in db.execute(select(WatchlistSnapshot).where(WatchlistSnapshot.watchlist_item_id == item.id)).scalars()
+        }
+        # A day with a price still blank is fetched again
+        existing_dates = {
+            d for d, row in saved.items()
+            if row.stock_price is not None and (row.option_price is not None or not (item.item_type == "CONTRACT"))
+        }
         missing_dates = [d for d in expected_dates if d not in existing_dates]
         if not missing_dates:
             continue
@@ -337,8 +339,13 @@ async def _backfill_watchlist_snapshots(
         for d in missing_dates:
             s_px = stock_candles.get(d)
             o_px = opt_candles.get(d) if item.item_type == "CONTRACT" else None
+            old_row = saved.get(d)
+            if old_row is not None:
+                s_px = s_px if s_px is not None else old_row.stock_price
+                o_px = o_px if o_px is not None else old_row.option_price
+            if old_row is None:
+                created += 1
             upsert_watchlist_snapshot(db, item, d, s_px, o_px)
-            created += 1
 
     db.commit()
     return created

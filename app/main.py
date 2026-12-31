@@ -2846,7 +2846,13 @@ async def _build_stock_historical_response(
     selected_expiry = expiry or stock_poller.universe.nearest_expiry or (expiries[0] if expiries else "")
     symbols = sorted(stock_poller.universe.stocks.keys())
     token_status = get_token_status(db)
-    available_dates = list_past_trading_dates(expiry=selected_expiry)
+    all_expiries = selected_expiry.strip().upper() == "ALL"
+    if all_expiries:
+        selected_expiry = "ALL"
+    selected_list = [x.strip() for x in norm_symbol.split(",") if x.strip()] if norm_symbol else []
+    # Candles are downloaded for one expiry at a time (API budget)
+    fetch_expiry = (stock_poller.universe.nearest_expiry or "") if all_expiries else selected_expiry
+    available_dates = list_past_trading_dates(expiry=fetch_expiry)
     lot_note = "Lot sizes shown are today's live lot sizes"
 
     today_str = datetime.now(IST).date().isoformat()
@@ -2878,24 +2884,25 @@ async def _build_stock_historical_response(
 
     warning_msg: Optional[str] = None
     if norm_symbol is not None:
-        _, fetch_err = await fetch_historical_for_symbol(
-            db, stock_poller.universe, token_status["token"], norm_symbol, selected_expiry, trade_date
-        )
-        if fetch_err:
-            warning_msg = fetch_err
+        for sym in selected_list:
+            _, fetch_err = await fetch_historical_for_symbol(
+                db, stock_poller.universe, token_status["token"], sym, fetch_expiry, trade_date
+            )
+            if fetch_err:
+                warning_msg = fetch_err
     else:
-        job_key = f"{selected_expiry}|{trade_date}"
+        job_key = f"{fetch_expiry}|{trade_date}"
         if hist_job.key != job_key or (not hist_job.running and not hist_job.complete):
             if len(stock_poller.universe.stocks) > 0:
                 # Check if at least one bar already exists when universe is populated & no token
                 existing_cnt = db.execute(
                     select(HistoricalOptionBar.id).where(
-                        HistoricalOptionBar.expiry == selected_expiry,
+                        HistoricalOptionBar.expiry == fetch_expiry,
                         HistoricalOptionBar.trade_date == trade_date,
                     ).limit(1)
                 ).scalar_one_or_none()
                 if existing_cnt is None or token_status["token"]:
-                    _start_historical_all_job(selected_expiry, trade_date)
+                    _start_historical_all_job(fetch_expiry, trade_date)
         if hist_job.running and not hist_job.complete:
             return StockOptionsResponse(
                 market_open=is_market_open(),
@@ -2928,12 +2935,13 @@ async def _build_stock_historical_response(
         if hist_job.error:
             warning_msg = hist_job.error
 
-    stmt = select(HistoricalOptionBar).where(
-        HistoricalOptionBar.expiry == selected_expiry,
-        HistoricalOptionBar.trade_date == trade_date,
-    )
+    stmt = select(HistoricalOptionBar).where(HistoricalOptionBar.trade_date == trade_date)
+    if not all_expiries:
+        stmt = stmt.where(HistoricalOptionBar.expiry == selected_expiry)
+    elif warning_msg is None:
+        warning_msg = "All expiries shows saved data; only the nearest expiry is downloaded"
     if norm_symbol is not None:
-        stmt = stmt.where(HistoricalOptionBar.symbol == norm_symbol)
+        stmt = stmt.where(HistoricalOptionBar.symbol.in_(selected_list))
     if norm_type is not None:
         stmt = stmt.where(HistoricalOptionBar.option_type == norm_type)
     if max_strike is not None:
@@ -2946,7 +2954,6 @@ async def _build_stock_historical_response(
 
     margin_rows = db.execute(
         select(SellMarginSnapshot).where(
-            SellMarginSnapshot.expiry == selected_expiry,
             SellMarginSnapshot.margin_date == trade_date,
         )
     ).scalars().all()
@@ -3117,6 +3124,7 @@ async def _build_stock_historical_response(
             be_min=be_min,
             roi_min=roi_min,
             side=norm_side,
+            margin=margin_val,
             be_max=be_max,
         )
         if cls_label == "QUALIFIED" and roi_warn_hist:

@@ -16,7 +16,7 @@ from app.instruments import StockUniverse, select_strikes_around_spot
 from app.investments import is_trading_day, last_completed_trading_day
 from app.market_hours import IST
 from app.models import HistoricalOptionBar, SellMarginSnapshot
-from app.upstox import UpstoxError, fetch_daily_candles_v3, get_upstox_call_stats
+from app.upstox import CANDLE_FAILED, UpstoxError, fetch_daily_candles_v3, get_upstox_call_stats
 
 
 def list_past_trading_dates(
@@ -182,6 +182,7 @@ async def fetch_historical_for_symbol(
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=10.0)
     fetched = 0
+    failed: Optional[str] = None
     try:
         stock_bars, stock_err = await fetch_daily_candles_v3(
             token, entry.eq_instrument_key, trade_date, trade_date, client=http
@@ -209,6 +210,9 @@ async def fetch_historical_for_symbol(
             opt_bars, opt_err = await fetch_daily_candles_v3(
                 token, c.instrument_key, trade_date, trade_date, client=http
             )
+            if opt_err == CANDLE_FAILED:
+                failed = opt_err  # leave uncached so it is retried
+                continue
             if opt_err:
                 db.commit()
                 return fetched, opt_err
@@ -229,7 +233,7 @@ async def fetch_historical_for_symbol(
             )
             fetched += 1
         db.commit()
-        return fetched, None
+        return fetched, failed
     except UpstoxError as exc:
         db.rollback()
         return fetched, f"Upstox error ({exc.status_code})"

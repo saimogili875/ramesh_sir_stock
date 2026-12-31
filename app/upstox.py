@@ -604,6 +604,9 @@ async def fetch_daily_candles(
             await http.aclose()
 
 
+CANDLE_FAILED = "Some candles could not be downloaded; reload to retry"
+
+
 async def fetch_daily_candles_v3(
     access_token: str,
     instrument_key: str,
@@ -633,7 +636,7 @@ async def fetch_daily_candles_v3(
             body_l = resp.text.lower()
             if "plus" in body_l or "expired" in body_l:
                 return {}, "Expired contracts need Upstox Plus"
-            return {}, None
+            return {}, CANDLE_FAILED
         candles = (resp.json().get("data") or {}).get("candles") or []
         bars: dict[str, tuple[float, int]] = {}
         for c in candles:
@@ -646,7 +649,7 @@ async def fetch_daily_candles_v3(
     except UpstoxError:
         raise
     except Exception:
-        return {}, None
+        return {}, CANDLE_FAILED
     finally:
         if owns_client:
             await http.aclose()

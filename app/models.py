@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -28,7 +28,7 @@ class OptionRow(Base):
     strike: Mapped[float] = mapped_column(Float, index=True)
     option_type: Mapped[str] = mapped_column(String(4), index=True)  # "CE" or "PE"
     ltp: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    oi: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    oi: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     nifty_spot: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     instrument_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     source: Mapped[str] = mapped_column(String(24), default="manual")
@@ -82,8 +82,8 @@ class StockOptionRow(Base):
     spot_price: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     lot_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     instrument_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    oi: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    volume: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    oi: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    volume: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     last_trade_time: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     ltp_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     source: Mapped[str] = mapped_column(String(24), default="manual")
@@ -153,7 +153,7 @@ class HistoricalOptionBar(Base):
     trade_date: Mapped[str] = mapped_column(String(16), index=True)
     stock_close: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     option_close: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    volume: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    volume: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     instrument_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 

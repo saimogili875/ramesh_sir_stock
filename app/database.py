@@ -176,6 +176,19 @@ def _ensure_column(target_engine, table: str, column: str, ddl_type: str) -> Non
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"))
 
 
+def _widen_to_bigint(target_engine, table: str, column: str) -> None:
+    """Postgres only: upgrade an existing INTEGER column to BIGINT."""
+    if target_engine.dialect.name != "postgresql":
+        return
+    insp = inspect(target_engine)
+    if not insp.has_table(table):
+        return
+    for col in insp.get_columns(table):
+        if col["name"] == column and str(col["type"]).upper() == "INTEGER":
+            with target_engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT"))
+
+
 def init_db(target_engine=None) -> None:
     """Create all database tables if they do not exist and run safe migrations."""
     from app import models  # noqa: F401
@@ -190,6 +203,14 @@ def init_db(target_engine=None) -> None:
         _ensure_column(eng, "stock_option_rows", "volume", "INTEGER")
         _ensure_column(eng, "stock_option_rows", "last_trade_time", ts_type)
         _ensure_column(eng, "stock_option_rows", "ltp_updated_at", ts_type)
+        for table, column in (
+            ("option_rows", "oi"),
+            ("option_rows", "volume"),
+            ("stock_option_rows", "oi"),
+            ("stock_option_rows", "volume"),
+            ("historical_option_bars", "volume"),
+        ):
+            _widen_to_bigint(eng, table, column)
     except Exception as exc:
         log_db_error(exc, "Startup database initialization")
         raise
