@@ -189,10 +189,26 @@ def _compute_daily_expiry_ist(now_ist: Optional[datetime] = None) -> datetime:
     return cutoff_today + timedelta(days=1)
 
 
+_SEALED = "enc:"
+
+
+def _seal_daily_token(token: str) -> str:
+    try:
+        return _SEALED + encrypt_secret(token, settings.encryption_key)
+    except ValueError:
+        return token  # no usable ENCRYPTION_KEY: keep login working
+
+
+def _open_daily_token(value: Optional[str], key: str) -> Optional[str]:
+    if value and value.startswith(_SEALED):
+        return decrypt_secret(value[len(_SEALED):], key)
+    return value
+
+
 def save_access_token(db: Session, token: str, now_ist: Optional[datetime] = None) -> None:
     now = now_ist or datetime.now(IST)
     expires = _compute_daily_expiry_ist(now)
-    _set_setting(db, TOKEN_KEY, token)
+    _set_setting(db, TOKEN_KEY, _seal_daily_token(token))
     _set_setting(db, TOKEN_DATE_KEY, now.strftime("%Y-%m-%d"))
     _set_setting(db, TOKEN_EXPIRES_KEY, expires.isoformat())
     db.commit()
@@ -280,7 +296,7 @@ def get_active_token(
     token_row = db.get(AppSetting, TOKEN_KEY)
     date_row = db.get(AppSetting, TOKEN_DATE_KEY)
     exp_row = db.get(AppSetting, TOKEN_EXPIRES_KEY)
-    daily_token = token_row.value if token_row else None
+    daily_token = _open_daily_token(token_row.value if token_row else None, key)
     token_date = date_row.value if date_row else None
 
     if not daily_token:

@@ -1101,6 +1101,10 @@
 
     if (data.warning) {
       showAlert(data.warning, "error");
+      shownWarning = data.warning;
+    } else if (shownWarning) {
+      if (alertBanner.textContent === shownWarning) clearAlert();
+      shownWarning = null;
     }
 
     renderSymbols(data.symbols, data.selected_symbol);
@@ -1193,6 +1197,7 @@
 
   let progressTimer = null;
   let feedLost = false;
+  let shownWarning = null;
   let loadSeq = 0;
 
   async function loadStocks(isFilterChange = false) {
@@ -1578,14 +1583,16 @@
   });
 
   async function loadSampleStocks() {
+    if (!window.confirm("Add sample rows to the live table?")) return;
     clearAlert();
+    const expiry = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
     await withBusy(sampleBtn, "Loading…", async () => {
       const sample = [
-        { symbol: "RELIANCE", expiry: "2026-12-31", strike: 1400, option_type: "CE", ltp: 45, spot_price: 1280, lot_size: 500 },
-        { symbol: "RELIANCE", expiry: "2026-12-31", strike: 1300, option_type: "PE", ltp: 38, spot_price: 1280, lot_size: 500 },
-        { symbol: "TCS", expiry: "2026-12-31", strike: 4500, option_type: "CE", ltp: 80, spot_price: 4000, lot_size: 175 },
-        { symbol: "TCS", expiry: "2026-12-31", strike: 3900, option_type: "PE", ltp: 52, spot_price: 4000, lot_size: 175 },
-        { symbol: "HDFCBANK", expiry: "2026-12-31", strike: 1800, option_type: "CE", ltp: null, spot_price: 1750, lot_size: 550 },
+        { symbol: "RELIANCE", expiry, strike: 1400, option_type: "CE", ltp: 45, spot_price: 1280, lot_size: 500 },
+        { symbol: "RELIANCE", expiry, strike: 1300, option_type: "PE", ltp: 38, spot_price: 1280, lot_size: 500 },
+        { symbol: "TCS", expiry, strike: 4500, option_type: "CE", ltp: 80, spot_price: 4000, lot_size: 175 },
+        { symbol: "TCS", expiry, strike: 3900, option_type: "PE", ltp: 52, spot_price: 4000, lot_size: 175 },
+        { symbol: "HDFCBANK", expiry, strike: 1800, option_type: "CE", ltp: null, spot_price: 1750, lot_size: 550 },
       ];
       const resp = await fetch("/api/stocks/manual", {
         method: "POST",
@@ -1602,6 +1609,7 @@
   sampleBtn.addEventListener("click", loadSampleStocks);
 
   clearBtn.addEventListener("click", () =>
+    window.confirm("Delete all saved stock rows?") &&
     withBusy(clearBtn, "Clearing…", async () => {
       clearAlert();
       const resp = await fetch("/api/stocks", { method: "DELETE" });

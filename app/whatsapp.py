@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Optional
 
 import httpx
@@ -93,6 +93,10 @@ async def deliver_pending_alerts(
     for ev in pending:
         if ev.delivery_status == "SENT":
             continue
+        if ev.delivery_status == "FAILED" and ev.created_at:
+            made = ev.created_at if ev.created_at.tzinfo else ev.created_at.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - made > timedelta(hours=1):
+                continue
         ok, _ = await send_waha_text(
             ev.message,
             chat_id=owner,

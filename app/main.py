@@ -554,6 +554,8 @@ async def _background_poller_loop() -> None:
         finally:
             _close_db_session(db)
         wait_sec = max(0.1, min(next_nifty_at, next_stocks_at) - time.monotonic())
+        if not active_ws_clients:
+            wait_sec = max(wait_sec, 1.0)
         await asyncio.sleep(wait_sec)
 
 
