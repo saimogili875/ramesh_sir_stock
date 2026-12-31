@@ -263,6 +263,10 @@ def _update_call_budget_throttle() -> None:
         poller.effective_poll = settings.poll_seconds
 
 
+# Expiry each open stocks tab is showing, so every one of them stays live
+stock_ws_expiries: dict[int, str] = {}
+
+
 async def poll_stocks_once(db: Session) -> None:
     """Run one non-overlapping tiered stock F&O poll cycle if market is open."""
     if stock_poller.lock.locked():
@@ -319,20 +323,23 @@ async def poll_stocks_once(db: Session) -> None:
                 if spot is None or spot <= 0:
                     continue
                 symbol_spots[sym] = spot
-                sym_expiry = target_expiry
-                if sym_expiry not in entry.strikes_by_expiry:
-                    today_ist_str = datetime.now(IST).strftime("%Y-%m-%d")
-                    sym_expiry = next(
-                        (e for e in sorted(entry.strikes_by_expiry) if e >= today_ist_str),
-                        target_expiry,
+                today_ist_str = datetime.now(IST).strftime("%Y-%m-%d")
+                chosen_expiries: set[str] = set()
+                for wanted in {target_expiry, *stock_ws_expiries.values()}:
+                    if wanted not in entry.strikes_by_expiry:
+                        wanted = next(
+                            (e for e in sorted(entry.strikes_by_expiry) if e >= today_ist_str),
+                            target_expiry,
+                        )
+                    chosen_expiries.add(wanted)
+                for sym_expiry in sorted(chosen_expiries):
+                    strikes = entry.strikes_by_expiry.get(sym_expiry, [])
+                    chosen_strikes = set(
+                        select_strikes_around_spot(strikes, spot, window=settings.stock_atm_window)
                     )
-                strikes = entry.strikes_by_expiry.get(sym_expiry, [])
-                chosen_strikes = set(
-                    select_strikes_around_spot(strikes, spot, window=settings.stock_atm_window)
-                )
-                for c in entry.contracts_by_expiry.get(sym_expiry, []):
-                    if c.strike in chosen_strikes:
-                        contracts_to_fetch.append(c)
+                    for c in entry.contracts_by_expiry.get(sym_expiry, []):
+                        if c.strike in chosen_strikes:
+                            contracts_to_fetch.append(c)
 
             if contracts_to_fetch:
                 ltp_map = await fetch_ltp_batch(
@@ -2791,6 +2798,7 @@ async def _run_historical_all_job(expiry: str, trade_date: str) -> None:
         hist_job.complete = True
     finally:
         hist_job.running = False
+        hist_job.finished_at = time.monotonic()
 
 
 def _start_historical_all_job(expiry: str, trade_date: str) -> None:
@@ -2892,7 +2900,8 @@ async def _build_stock_historical_response(
                 warning_msg = fetch_err
     else:
         job_key = f"{fetch_expiry}|{trade_date}"
-        if hist_job.key != job_key or (not hist_job.running and not hist_job.complete):
+        retry_due = bool(hist_job.error) and time.monotonic() - hist_job.finished_at > 300
+        if hist_job.key != job_key or (not hist_job.running and (not hist_job.complete or retry_due)):
             if len(stock_poller.universe.stocks) > 0:
                 # Check if at least one bar already exists when universe is populated & no token
                 existing_cnt = db.execute(
@@ -3659,6 +3668,8 @@ async def ws_stocks(
     await websocket.accept()
     ws_id = id(websocket)
     active_ws_clients.add(ws_id)
+    if expiry and expiry.strip().upper() != "ALL":
+        stock_ws_expiries[ws_id] = expiry.strip()
     current_side = side if side.strip().upper() in ("BUY", "SELL") else "BUY"
     try:
         while True:
@@ -3699,4 +3710,5 @@ async def ws_stocks(
         return
     finally:
         active_ws_clients.discard(ws_id)
+        stock_ws_expiries.pop(ws_id, None)
 

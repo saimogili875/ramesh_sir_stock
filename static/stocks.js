@@ -1192,6 +1192,7 @@
   }
 
   let progressTimer = null;
+  let feedLost = false;
   let loadSeq = 0;
 
   async function loadStocks(isFilterChange = false) {
@@ -1266,8 +1267,20 @@
           // Ignore malformed frame
         }
       };
-      ws.onclose = () => {
+      ws.onopen = () => {
+        if (feedLost) clearAlert();
+        feedLost = false;
+      };
+      ws.onclose = async () => {
+        feedLost = true;
+        showAlert("Live feed disconnected, retrying. Prices on screen may be old.");
         wsReconnectTimer = setTimeout(connectWebSocket, 3000);
+        try {
+          const res = await fetch("/api/status");
+          if (res.status === 401) window.location.href = "/login";
+        } catch {
+          // Server unreachable: keep retrying
+        }
       };
     } catch {
       // Fallback to manual/REST

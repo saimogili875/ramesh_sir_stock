@@ -176,7 +176,7 @@ async def fetch_historical_for_symbol(
         return 0, "Upstox not connected"
 
     # Respect 30-min Upstox call budget
-    if get_upstox_call_stats()["calls_last_30m"] >= settings.max_calls_per_30min:
+    if get_upstox_call_stats()["calls_last_30m"] >= settings.max_calls_per_30min // 2:
         return 0, "Upstox API call budget reached; try again shortly"
 
     owns_client = client is None
@@ -204,7 +204,7 @@ async def fetch_historical_for_symbol(
         for c in target_contracts:
             if (c.strike, c.option_type) in cached_keys:
                 continue
-            if get_upstox_call_stats()["calls_last_30m"] >= settings.max_calls_per_30min:
+            if get_upstox_call_stats()["calls_last_30m"] >= settings.max_calls_per_30min // 2:
                 db.commit()
                 return fetched, "Upstox API call budget reached; try again shortly"
             opt_bars, opt_err = await fetch_daily_candles_v3(
@@ -250,4 +250,5 @@ class HistoricalJobState:
     total: int = 0
     complete: bool = False
     error: Optional[str] = None
+    finished_at: float = 0.0
     task: Optional[asyncio.Task] = field(default=None, repr=False)
