@@ -195,7 +195,7 @@ _SEALED = "enc:"
 def _seal_daily_token(token: str) -> str:
     try:
         return _SEALED + encrypt_secret(token, settings.encryption_key)
-    except ValueError:
+    except (ValueError, RuntimeError):
         return token  # no usable ENCRYPTION_KEY: keep login working
 
 

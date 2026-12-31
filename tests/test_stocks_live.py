@@ -352,6 +352,7 @@ def test_playwright_stocks_smoke():
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             page = browser.new_page()
+            page.on("dialog", lambda dialog: dialog.accept())
             console_errors: list[str] = []
             page_errors: list[str] = []
             page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)

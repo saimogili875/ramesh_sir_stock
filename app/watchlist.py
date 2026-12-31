@@ -248,6 +248,7 @@ async def save_watchlist_snapshots_after_close(
         if opt_key:
             keys_needed.add(opt_key)
 
+    db.commit()  # hold no transaction while waiting on Upstox
     ltps: dict[str, float] = {}
     if token and keys_needed and get_upstox_call_stats()["calls_last_30m"] < settings.max_calls_per_30min:
         key_list = sorted(keys_needed)

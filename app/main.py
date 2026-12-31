@@ -266,6 +266,11 @@ def _update_call_budget_throttle() -> None:
 # Expiry each open stocks tab is showing, so every one of them stays live
 stock_ws_expiries: dict[int, str] = {}
 
+# When each contract's full quote was last requested. Upstox takes up to 500 keys per call.
+quote_fetched_at: dict[str, float] = {}
+QUOTE_BATCH_SIZE = 500
+QUOTE_REFRESH_SECONDS = 30.0
+
 
 async def poll_stocks_once(db: Session) -> None:
     """Run one non-overlapping tiered stock F&O poll cycle if market is open."""
@@ -3342,11 +3347,23 @@ async def _build_stock_options_response_with_margins(
             option_type=option_type, max_strike=max_strike,
             max_cost=None if norm_side == "SELL" else max_cost, min_ltp=min_ltp, min_oi=min_oi,
             stale_minutes=0, include_charges=include_charges, move_source="fixed",
-            classification=None if norm_side == "SELL" else classification, side=side,
-            sell_scenario=sell_scenario, search=search, sort=sort, page=page, page_size=page_size,
-        ).rows[:page_size]
-        missing_quote_keys = [r.instrument_key for r in quote_rows if r.instrument_key]
+            classification=None, side=side,
+            sell_scenario=sell_scenario, search=search, sort=sort, limit_page=False,
+        ).rows
+        # All matching rows take turns, oldest first, so none is left to go stale
+        now_mono = time.monotonic()
+        due = sorted(
+            (
+                r for r in quote_rows
+                if r.instrument_key
+                and now_mono - quote_fetched_at.get(r.instrument_key, -1e9) >= QUOTE_REFRESH_SECONDS
+            ),
+            key=lambda r: quote_fetched_at.get(r.instrument_key, -1e9),
+        )
+        quote_rows = due[:QUOTE_BATCH_SIZE]
+        missing_quote_keys = [r.instrument_key for r in quote_rows]
         if missing_quote_keys:
+            quote_fetched_at.update(dict.fromkeys(missing_quote_keys, now_mono))
             db.commit()  # release the database connection while waiting on Upstox
             quotes = await fetch_quotes_batch(status["token"], missing_quote_keys)
             if quotes:

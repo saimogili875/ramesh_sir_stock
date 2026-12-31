@@ -246,6 +246,7 @@ async def save_daily_snapshots_after_close(
         )
         if token and (eq_key or opt_key):
             keys = [k for k in (eq_key, opt_key) if k]
+            db.commit()  # hold no transaction while waiting on Upstox
             try:
                 ltps = await fetch_ltp_batch(token, keys)
                 if eq_key:
@@ -263,6 +264,7 @@ async def save_daily_snapshots_after_close(
                 option_price = fb_opt
 
         upsert_investment_snapshot(db, inv, today_str, stock_price, option_price)
+        db.commit()
         saved += 1
 
     db.commit()
