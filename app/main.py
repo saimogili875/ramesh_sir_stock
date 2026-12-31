@@ -152,6 +152,7 @@ from app.upstox import (
     fetch_option_chain,
     fetch_quotes_batch,
     fetch_sell_margins,
+    queued_sell_margins,
     fetch_typical_monthly_move,
     get_active_token,
     get_token_status,
@@ -2203,6 +2204,7 @@ async def ws_options(
             payload["needs_relogin"] = poller.needs_relogin or status["needs_relogin"]
             payload["upstox_connected"] = bool(status["token"]) and not payload["needs_relogin"]
 
+            db.close()  # an idle tab must not hold a database connection
             await websocket.send_json(payload)
             await asyncio.sleep(interval)
     except WebSocketDisconnect:
@@ -3304,6 +3306,45 @@ async def _build_stock_options_response_with_margins(
         is_market_open() and bool(status["token"]) and not status["needs_relogin"]
     )
 
+    # Page-only OI / volume / last_trade_time enrichment when missing
+    if is_market_open() and status["token"] and not status["needs_relogin"]:
+        # Ignore the stale filter here, so hidden rows get a new trade time
+        quote_rows = _build_stock_options_response(
+            db=db, symbol=symbol, expiry=expiry, target_price=target_price,
+            spot_override=spot_override, default_move_pct=default_move_pct,
+            index_default_move_pct=index_default_move_pct, target_mode=target_mode,
+            extra_move_pct=extra_move_pct, be_min=be_min, be_max=be_max, roi_min=roi_min,
+            option_type=option_type, max_strike=max_strike,
+            max_cost=None if norm_side == "SELL" else max_cost, min_ltp=min_ltp, min_oi=min_oi,
+            stale_minutes=0, include_charges=include_charges, move_source="fixed",
+            classification=None if norm_side == "SELL" else classification, side=side,
+            sell_scenario=sell_scenario, search=search, sort=sort, page=page, page_size=page_size,
+        ).rows[:page_size]
+        missing_quote_keys = [r.instrument_key for r in quote_rows if r.instrument_key]
+        if missing_quote_keys:
+            db.commit()  # release the database connection while waiting on Upstox
+            quotes = await fetch_quotes_batch(status["token"], missing_quote_keys)
+            if quotes:
+                quote_upserts = []
+                for r in quote_rows:
+                    q = quotes.get(r.instrument_key or "")
+                    if q:
+                        quote_upserts.append(
+                            StockOptionRowIn(
+                                symbol=r.symbol,
+                                expiry=r.expiry,
+                                strike=r.strike,
+                                option_type=r.option_type,
+                                ltp=q.get("ltp"),
+                                oi=q.get("oi"),
+                                volume=q.get("volume"),
+                                last_trade_time=q.get("last_trade_time"),
+                                instrument_key=r.instrument_key,
+                            )
+                        )
+                if quote_upserts:
+                    _upsert_stock_rows(db, quote_upserts, source="upstox")
+
     if need_preview:
         preview = _build_stock_options_response(
             db=db,
@@ -3336,36 +3377,6 @@ async def _build_stock_options_response_with_margins(
             limit_page=False if norm_side == "SELL" else True,
         )
 
-        # Page-only OI / volume / last_trade_time enrichment when missing
-        if is_market_open() and status["token"] and not status["needs_relogin"]:
-            missing_quote_keys = [
-                r.instrument_key
-                for r in preview.rows[:page_size]
-                if r.instrument_key and r.oi is None
-            ]
-            if missing_quote_keys:
-                quotes = await fetch_quotes_batch(status["token"], missing_quote_keys)
-                if quotes:
-                    quote_upserts = []
-                    for r in preview.rows[:page_size]:
-                        q = quotes.get(r.instrument_key or "")
-                        if q:
-                            quote_upserts.append(
-                                StockOptionRowIn(
-                                    symbol=r.symbol,
-                                    expiry=r.expiry,
-                                    strike=r.strike,
-                                    option_type=r.option_type,
-                                    ltp=q.get("ltp"),
-                                    oi=q.get("oi"),
-                                    volume=q.get("volume"),
-                                    last_trade_time=q.get("last_trade_time"),
-                                    instrument_key=r.instrument_key,
-                                )
-                            )
-                    if quote_upserts:
-                        _upsert_stock_rows(db, quote_upserts, source="upstox")
-
         if norm_move_source == "historical" and status["token"] and not status["needs_relogin"]:
             page_symbols = list({r.symbol for r in preview.rows[:page_size]})
             for sym in page_symbols:
@@ -3392,24 +3403,17 @@ async def _build_stock_options_response_with_margins(
             if not status["token"] or status["needs_relogin"]:
                 margin_reason = "Market closed" if not is_market_open() else "Upstox not connected"
             elif items:
-                stock_poller.margin_fetching = True
-                stock_poller.margin_fetched = 0
+                db.commit()  # release the database connection while waiting on Upstox
+                found, still_loading = await queued_sell_margins(
+                    status["token"], items, fetch_sell_margins, wait=2.0
+                )
+                span_margins.update({key: found.get(key) for key, _qty in items})
+                margin_fetched = len(found)
+                stock_poller.margin_fetching = still_loading
+                stock_poller.margin_fetched = margin_fetched
                 stock_poller.margin_total = margin_total
-                try:
-                    loop = asyncio.get_running_loop()
-                    # Don't hold the Sell view: the rest load on later refreshes
-                    deadline = loop.time() + 2.0
-                    for i in range(0, len(items), 20):
-                        if loop.time() >= deadline:
-                            margin_reason = "Margins still loading"
-                            break
-                        batch = items[i : i + 20]
-                        batch_res = await fetch_sell_margins(status["token"], batch)
-                        span_margins.update(batch_res)
-                        margin_fetched = min(margin_total, i + len(batch))
-                        stock_poller.margin_fetched = margin_fetched
-                finally:
-                    stock_poller.margin_fetching = False
+                if still_loading:
+                    margin_reason = "Margins still loading"
                 if span_margins:
                     today_ist_str = datetime.now(IST).date().isoformat()
                     now_utc = datetime.now(timezone.utc)
@@ -3674,6 +3678,7 @@ async def ws_stocks(
                 page=page,
                 page_size=page_size,
             )
+            db.close()  # an idle tab must not hold a database connection
             await websocket.send_json(resp_obj.model_dump(mode="json"))
             await asyncio.sleep(interval)
     except WebSocketDisconnect:

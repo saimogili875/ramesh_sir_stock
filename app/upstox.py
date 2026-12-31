@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import statistics
+import asyncio
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -50,8 +51,51 @@ def reset_margin_cache() -> None:
     """Clear margin cache and 429 backoff state (useful for tests)."""
     global _MARGIN_BACKOFF_SECONDS, _MARGIN_BACKOFF_UNTIL
     _MARGIN_CACHE.clear()
+    _LATEST_MARGINS.clear()
+    _PENDING_MARGINS.clear()
     _MARGIN_BACKOFF_SECONDS = 0.0
     _MARGIN_BACKOFF_UNTIL = 0.0
+
+
+# Margins are fetched by one background task that carries on across requests
+_LATEST_MARGINS: dict[str, tuple[float, float]] = {}
+_PENDING_MARGINS: dict[str, int] = {}
+_MARGIN_TASK: Optional[asyncio.Task] = None
+MARGIN_REFRESH_SECONDS = 60.0
+MARGIN_MAX_AGE_SECONDS = 300.0
+
+
+async def _drain_margins(access_token: str, fetch) -> None:
+    while _PENDING_MARGINS:
+        batch = list(_PENDING_MARGINS.items())[:20]
+        result = await fetch(access_token, batch)
+        for key, _qty in batch:
+            _PENDING_MARGINS.pop(key, None)
+            value = result.get(key)
+            if value is not None:
+                _LATEST_MARGINS[key] = (value, time.monotonic())
+
+
+async def queued_sell_margins(access_token: str, items, fetch, wait: float):
+    """Queue margins, wait briefly, and return (known margins, still_loading)."""
+    global _MARGIN_TASK
+    now = time.monotonic()
+    for key, qty in items:
+        known = _LATEST_MARGINS.get(key)
+        if known is None or now - known[1] > MARGIN_REFRESH_SECONDS:
+            _PENDING_MARGINS.setdefault(key, qty)
+    loop = asyncio.get_running_loop()
+    if _PENDING_MARGINS and (_MARGIN_TASK is None or _MARGIN_TASK.done() or _MARGIN_TASK.get_loop() is not loop):
+        _MARGIN_TASK = loop.create_task(_drain_margins(access_token, fetch))
+    if _MARGIN_TASK is not None and not _MARGIN_TASK.done() and _MARGIN_TASK.get_loop() is loop:
+        await asyncio.wait({_MARGIN_TASK}, timeout=wait)
+    now = time.monotonic()
+    known_margins = {
+        key: _LATEST_MARGINS[key][0]
+        for key, _qty in items
+        if key in _LATEST_MARGINS and now - _LATEST_MARGINS[key][1] <= MARGIN_MAX_AGE_SECONDS
+    }
+    return known_margins, any(key in _PENDING_MARGINS for key, _qty in items)
 
 
 def record_upstox_call() -> None:

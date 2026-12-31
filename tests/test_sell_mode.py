@@ -145,6 +145,7 @@ def test_sell_mode_on_demand_paging_and_scenarios(client: TestClient, monkeypatc
         return {k: None for k, _ in items}
 
     monkeypatch.setattr(main_module, "fetch_sell_margins", fake_none_margins)
+    reset_margin_cache()  # margins are reused for a while, so clear them first
     none_resp = client.get(
         "/api/stocks/options",
         params={"side": "SELL", "classification": "ALL", "page": 1, "page_size": 2},
