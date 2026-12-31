@@ -771,9 +771,13 @@ def _is_https_request(request: Request) -> bool:
 
 def _get_client_ip(request: Request) -> str:
     if settings.trust_proxy:
+        # Set by Cloudflare in front of Render; otherwise use the proxy-appended (last) address
+        edge_ip = request.headers.get("cf-connecting-ip", "").strip()
+        if edge_ip:
+            return edge_ip
         forwarded_for = request.headers.get("x-forwarded-for", "")
         if forwarded_for:
-            return forwarded_for.split(",")[0].strip()
+            return forwarded_for.split(",")[-1].strip()
     return request.client.host if request.client else "unknown"
 
 
@@ -1019,13 +1023,7 @@ async def trades_page(
     if error:
         return RedirectResponse(url=f"/?auth_error={quote(error)}")
     if code:
-        try:
-            token = await exchange_code_for_token(code)
-            save_access_token(db, token)
-            _reset_relogin_state()
-        except UpstoxError as exc:
-            return RedirectResponse(url=f"/?auth_error={quote(exc.message)}")
-        return RedirectResponse(url="/?auth=ok")
+        return RedirectResponse(url=f"/auth/callback?{request.url.query}")
 
     if not settings.legacy_pages_enabled:
         raise HTTPException(status_code=404, detail="Legacy page disabled.")
@@ -2216,18 +2214,21 @@ async def ws_options(
 def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str = "manual") -> int:
     now = _utcnow()
     count = 0
-    for item in items:
-        existing = db.execute(
+    symbols = list({item.symbol for item in items})
+    expiries = list({item.expiry for item in items})
+    rows_by_key = {
+        (row.symbol, row.expiry, row.strike, row.option_type): row
+        for row in db.execute(
             select(StockOptionRow).where(
-                StockOptionRow.symbol == item.symbol,
-                StockOptionRow.expiry == item.expiry,
-                StockOptionRow.strike == item.strike,
-                StockOptionRow.option_type == item.option_type,
+                StockOptionRow.symbol.in_(symbols), StockOptionRow.expiry.in_(expiries)
             )
-        ).scalar_one_or_none()
+        ).scalars()
+    }
+    for item in items:
+        key = (item.symbol, item.expiry, item.strike, item.option_type)
+        existing = rows_by_key.get(key)
         if existing is None:
-            db.add(
-                StockOptionRow(
+            rows_by_key[key] = row = StockOptionRow(
                     symbol=item.symbol,
                     expiry=item.expiry,
                     strike=item.strike,
@@ -2241,11 +2242,15 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
                     last_trade_time=item.last_trade_time,
                     source=source,
                     updated_at=now,
+                    ltp_updated_at=now if item.ltp is not None else None,
                 )
-            )
+            db.add(row)
         else:
             if item.ltp is not None:
                 existing.ltp = item.ltp
+                existing.ltp_updated_at = now
+            elif existing.ltp_updated_at is None and existing.ltp is not None:
+                existing.ltp_updated_at = existing.updated_at
             if item.spot_price is not None:
                 existing.spot_price = item.spot_price
             if item.lot_size is not None:
@@ -2464,10 +2469,11 @@ def _build_stock_options_response(
         net_profit_val: Optional[float] = None
         net_roi_val: Optional[float] = None
 
+        price_time = r.ltp_updated_at or r.updated_at
         updated_utc = (
-            r.updated_at.replace(tzinfo=timezone.utc)
-            if r.updated_at.tzinfo is None
-            else r.updated_at.astimezone(timezone.utc)
+            price_time.replace(tzinfo=timezone.utc)
+            if price_time.tzinfo is None
+            else price_time.astimezone(timezone.utc)
         )
         age_sec = round(max(0.0, (now_utc - updated_utc).total_seconds()), 1)
         is_old_flag = is_price_old(updated_utc, now=now_utc, stale_minutes=stale_minutes)

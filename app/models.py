@@ -85,6 +85,7 @@ class StockOptionRow(Base):
     oi: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     volume: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     last_trade_time: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    ltp_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     source: Mapped[str] = mapped_column(String(24), default="manual")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 

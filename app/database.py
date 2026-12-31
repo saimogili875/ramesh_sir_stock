@@ -189,6 +189,7 @@ def init_db(target_engine=None) -> None:
         _ensure_column(eng, "stock_option_rows", "oi", "INTEGER")
         _ensure_column(eng, "stock_option_rows", "volume", "INTEGER")
         _ensure_column(eng, "stock_option_rows", "last_trade_time", ts_type)
+        _ensure_column(eng, "stock_option_rows", "ltp_updated_at", ts_type)
     except Exception as exc:
         log_db_error(exc, "Startup database initialization")
         raise

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from datetime import datetime
 from typing import Any, Optional
 
@@ -274,7 +276,7 @@ async def save_watchlist_snapshots_after_close(
     return saved
 
 
-async def backfill_watchlist_snapshots(
+async def _backfill_watchlist_snapshots(
     db: Session,
     universe: Optional[StockUniverse],
     now_ist: Optional[datetime] = None,
@@ -323,6 +325,7 @@ async def backfill_watchlist_snapshots(
                 db, universe, item.symbol, item.expiry, item.strike, item.option_type
             )
 
+        db.commit()  # hold no transaction while waiting on Upstox
         if token and get_upstox_call_stats()["calls_last_30m"] < settings.max_calls_per_30min:
             from_d = missing_dates[0]
             to_d = missing_dates[-1]
@@ -421,3 +424,21 @@ def serialize_watchlist_payload(
         "snapshots": {str(k): v for k, v in snaps_by_item.items()},
         "starred_keys": sorted(set(starred_keys)),
     }
+
+
+_backfill_lock: Optional[tuple] = None
+
+
+async def backfill_watchlist_snapshots(
+    db: Session,
+    universe: Optional[StockUniverse],
+    now_ist: Optional[datetime] = None,
+    token: Optional[str] = None,
+) -> int:
+    """Run one backfill at a time."""
+    global _backfill_lock
+    loop = asyncio.get_running_loop()
+    if _backfill_lock is None or _backfill_lock[0] is not loop:
+        _backfill_lock = (loop, asyncio.Lock())
+    async with _backfill_lock[1]:
+        return await _backfill_watchlist_snapshots(db, universe, now_ist=now_ist, token=token)

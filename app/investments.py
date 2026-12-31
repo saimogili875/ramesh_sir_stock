@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
@@ -267,7 +269,7 @@ async def save_daily_snapshots_after_close(
     return saved
 
 
-async def backfill_missed_snapshots(
+async def _backfill_missed_snapshots(
     db: Session,
     universe: Optional[StockUniverse],
     now_ist: Optional[datetime] = None,
@@ -308,6 +310,7 @@ async def backfill_missed_snapshots(
         eq_key, opt_key = resolve_instrument_keys(
             db, universe, inv.symbol, inv.expiry, inv.strike, inv.option_type
         )
+        db.commit()  # hold no transaction while waiting on Upstox
         if token:
             from_d = missing_dates[0]
             to_d = missing_dates[-1]
@@ -425,3 +428,21 @@ def serialize_investments_payload(
         "investments": items,
         "snapshots": {str(k): v for k, v in snaps_by_inv.items()},
     }
+
+
+_backfill_lock: Optional[tuple] = None
+
+
+async def backfill_missed_snapshots(
+    db: Session,
+    universe: Optional[StockUniverse],
+    now_ist: Optional[datetime] = None,
+    token: Optional[str] = None,
+) -> int:
+    """Run one backfill at a time."""
+    global _backfill_lock
+    loop = asyncio.get_running_loop()
+    if _backfill_lock is None or _backfill_lock[0] is not loop:
+        _backfill_lock = (loop, asyncio.Lock())
+    async with _backfill_lock[1]:
+        return await _backfill_missed_snapshots(db, universe, now_ist=now_ist, token=token)

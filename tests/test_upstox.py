@@ -1,6 +1,7 @@
 """Tests for Phase 5: Upstox OAuth, option chain parsing, error handling, and WebSocket."""
 
 from __future__ import annotations
+from urllib.parse import parse_qs, urlsplit
 
 import asyncio
 
@@ -93,9 +94,17 @@ def test_trades_redirect_uri_handles_oauth_code(client: TestClient, monkeypatch)
 
     monkeypatch.setattr(main_module, "exchange_code_for_token", fake_exchange)
 
-    resp = client.get("/trades?code=trades-code", follow_redirects=False)
+    # A code without the signed state from /auth/login is refused
+    client.get("/trades?code=trades-code")
+    assert client.get("/auth/status").json()["connected"] is False
+
+    login = client.get("/auth/login", follow_redirects=False)
+    state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    hop = client.get(f"/trades?code=trades-code&state={state}", follow_redirects=False)
+    assert hop.headers["location"].startswith("/auth/callback?")
+    resp = client.get(hop.headers["location"], follow_redirects=False)
     assert resp.status_code == 307
-    assert resp.headers["location"] == "/?auth=ok"
+    assert resp.headers["location"] == "/stocks?auth=ok"
     assert client.get("/auth/status").json()["connected"] is True
 
 
