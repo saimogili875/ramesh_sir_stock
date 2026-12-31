@@ -3398,7 +3398,7 @@ async def _build_stock_options_response_with_margins(
                 try:
                     loop = asyncio.get_running_loop()
                     # Don't hold the Sell view: the rest load on later refreshes
-                    deadline = loop.time() + 6.0
+                    deadline = loop.time() + 2.0
                     for i in range(0, len(items), 20):
                         if loop.time() >= deadline:
                             margin_reason = "Margins still loading"

@@ -1,5 +1,5 @@
 (() => {
-  const REFRESH_STORAGE_KEY = "stocks_refresh_interval";
+  const REFRESH_STORAGE_KEY = "stocks_refresh_interval_v2";
   const FILTERS_STORAGE_KEY = "stocks_filters_v1";
 
   const searchInput = document.getElementById("stock-search-input");
@@ -185,7 +185,7 @@
   if (savedRefresh && ["1", "2", "5", "10", "15", "20", "30", "45", "60"].includes(savedRefresh)) {
     refreshSelect.value = savedRefresh;
   } else {
-    refreshSelect.value = "10";
+    refreshSelect.value = "15";
   }
 
   function getRefreshInterval() {
@@ -1276,6 +1276,15 @@
 
   async function applyAndReconnect() {
     saveFilters();
+    // Stop the old live feed first, so it can't redraw the previous view after a tap
+    if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+    if (ws) {
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.close();
+      ws = null;
+    }
     await loadStocks(true);
     connectWebSocket();
   }

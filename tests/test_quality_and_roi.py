@@ -366,7 +366,7 @@ def test_simplified_screener_formulas_and_reverification(client: TestClient, mon
     # Verify simplified UI defaults on /stocks
     page_html = client.get("/stocks").text
     assert 'id="stock-est-charges" type="checkbox" checked' in page_html
-    assert '<option value="10" selected>10s</option>' in page_html
+    assert '<option value="15" selected>15s</option>' in page_html
 
     # Seed S=1000, P=20, L=500, CE K=1090, PE K=910
     client.post(
