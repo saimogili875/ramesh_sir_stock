@@ -54,6 +54,11 @@ class Settings:
     roi_warn_pct: float = float(os.getenv("ROI_WARN_PCT", "300"))
     charges_brokerage_per_order: float = float(os.getenv("CHARGES_BROKERAGE_PER_ORDER", "20.0"))
     charges_rate_pct: float = float(os.getenv("CHARGES_RATE_PCT", "0.1"))
+    charges_stt_sell_pct: float = float(os.getenv("CHARGES_STT_SELL_PCT", "0.15"))
+    charges_nse_txn_pct: float = float(os.getenv("CHARGES_NSE_TXN_PCT", "0.03553"))
+    charges_sebi_pct: float = float(os.getenv("CHARGES_SEBI_PCT", "0.0001"))
+    charges_stamp_buy_pct: float = float(os.getenv("CHARGES_STAMP_BUY_PCT", "0.003"))
+    charges_gst_pct: float = float(os.getenv("CHARGES_GST_PCT", "18.0"))
     instruments_cache_path: str = os.getenv(
         "INSTRUMENTS_CACHE_PATH", "data/nse_instruments.json.gz"
     )

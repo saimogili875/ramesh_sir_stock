@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime as _dt, timedelta as _td
+from zoneinfo import ZoneInfo as _ZI
+_TODAY_IST = _dt.now(_ZI("Asia/Kolkata")).date()
+FUTURE_EXP = (_TODAY_IST + _td(days=20)).isoformat()
+FUTURE_EXP_2 = (_TODAY_IST + _td(days=48)).isoformat()
+PAST_TD = (_TODAY_IST - _td(days=1) if _TODAY_IST.weekday() not in (0, 6) else _TODAY_IST - _td(days=3)).isoformat()
+
 import asyncio
 import socket
 import threading
@@ -110,10 +117,10 @@ def test_sell_mode_on_demand_paging_and_scenarios(client: TestClient, monkeypatc
     client.post(
         "/api/stocks/manual",
         json=[
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500, "instrument_key": "NSE_FO|REL_1500"},
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1550, "option_type": "CE", "ltp": 35.0, "spot_price": 1280.0, "lot_size": 500, "instrument_key": "NSE_FO|REL_1550"},
-            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4600, "option_type": "CE", "ltp": 80.0, "spot_price": 4000.0, "lot_size": 175, "instrument_key": "NSE_FO|TCS_4600"},
-            {"symbol": "INFY", "expiry": "2026-12-31", "strike": 2100, "option_type": "CE", "ltp": 30.0, "spot_price": 1800.0, "lot_size": 400, "instrument_key": "NSE_FO|INFY_2100"},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1500, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500, "instrument_key": "NSE_FO|REL_1500"},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1550, "option_type": "CE", "ltp": 35.0, "spot_price": 1280.0, "lot_size": 500, "instrument_key": "NSE_FO|REL_1550"},
+            {"symbol": "TCS", "expiry": FUTURE_EXP, "strike": 4600, "option_type": "CE", "ltp": 80.0, "spot_price": 4000.0, "lot_size": 175, "instrument_key": "NSE_FO|TCS_4600"},
+            {"symbol": "INFY", "expiry": FUTURE_EXP, "strike": 2100, "option_type": "CE", "ltp": 30.0, "spot_price": 1800.0, "lot_size": 400, "instrument_key": "NSE_FO|INFY_2100"},
         ],
     )
 
@@ -160,7 +167,7 @@ def test_sell_mode_over_50_candidates_ce_and_pe_batches_and_unavailable_reasons(
     for i in range(30):
         rows_payload.append({
             "symbol": f"STKCE{i:02d}",
-            "expiry": "2026-12-31",
+            "expiry": FUTURE_EXP,
             "strike": 1090,
             "option_type": "CE",
             "ltp": 20.0,
@@ -170,7 +177,7 @@ def test_sell_mode_over_50_candidates_ce_and_pe_batches_and_unavailable_reasons(
         })
         rows_payload.append({
             "symbol": f"STKPE{i:02d}",
-            "expiry": "2026-12-31",
+            "expiry": FUTURE_EXP,
             "strike": 910,
             "option_type": "PE",
             "ltp": 20.0,
@@ -181,7 +188,7 @@ def test_sell_mode_over_50_candidates_ce_and_pe_batches_and_unavailable_reasons(
     for i in range(10):
         rows_payload.append({
             "symbol": f"LOWBE{i:02d}",
-            "expiry": "2026-12-31",
+            "expiry": FUTURE_EXP,
             "strike": 1000,
             "option_type": "CE",
             "ltp": 20.0,
@@ -255,7 +262,7 @@ def test_sell_charges_use_premium_and_roi_uses_margin(client: TestClient, monkey
         "/api/stocks/manual",
         json={
             "symbol": "RELIANCE",
-            "expiry": "2026-12-31",
+            "expiry": FUTURE_EXP,
             "strike": 1500,
             "option_type": "CE",
             "ltp": 40.0,
@@ -274,12 +281,12 @@ def test_sell_charges_use_premium_and_roi_uses_margin(client: TestClient, monkey
         params={"symbol": "RELIANCE", "side": "SELL", "sell_scenario": "flat", "include_charges": "true", "classification": "ALL"},
     ).json()
     row = res["rows"][0]
-    # Entry premium = 40 * 500 = 20000; exit at flat spot 1300 (OTM) = 0 -> charges = 20 + 20000*0.1% = 40.0 (NOT 120.0 from margin 100000!)
+    from app.calc import estimate_roundtrip_charges
     assert row["margin"] == 100000.0
-    assert row["est_charges"] == 40.0
+    assert row["est_charges"] == estimate_roundtrip_charges(20000.0, 0.0, side="SELL")
     assert row["profit_at_target"] == 20000.0
-    assert row["net_profit"] == 19960.0
-    assert row["net_roi_pct"] == pytest.approx(19.96, abs=0.01)
+    assert row["net_profit"] == round(20000.0 - row["est_charges"], 2)
+    assert row["net_roi_pct"] == pytest.approx(round(row["net_profit"] / 100000.0 * 100.0, 2), abs=0.01)
 
 
 def test_playwright_sell_mode_smoke(monkeypatch):
@@ -316,7 +323,7 @@ def test_playwright_sell_mode_smoke(monkeypatch):
         return {k: 125000.0 for k, _ in items}
 
     async def fake_option_chain(access_token: str, expiry_date=None):
-        return [], 25800.0, "2026-12-31"
+        return [], 25800.0, FUTURE_EXP
 
     monkeypatch.setattr(main_module, "fetch_sell_margins", fake_margins)
     monkeypatch.setattr(main_module, "fetch_option_chain", fake_option_chain)
@@ -347,7 +354,7 @@ def test_playwright_sell_mode_smoke(monkeypatch):
                 "/api/stocks/manual",
                 json={
                     "symbol": "RELIANCE",
-                    "expiry": "2026-12-31",
+                    "expiry": FUTURE_EXP,
                     "strike": 1500,
                     "option_type": "CE",
                     "ltp": 45.0,

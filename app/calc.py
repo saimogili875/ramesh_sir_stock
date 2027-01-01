@@ -245,19 +245,67 @@ def estimate_charges(
     return round(brokerage_per_order + (amount * rate_pct / 100.0), 2)
 
 
+def _order_charges(
+    amount: float,
+    is_buy: bool,
+    *,
+    brokerage_per_order: float = 20.0,
+    stt_sell_pct: float = 0.15,
+    nse_txn_pct: float = 0.03553,
+    sebi_pct: float = 0.0001,
+    stamp_buy_pct: float = 0.003,
+    gst_pct: float = 18.0,
+) -> float:
+    nse_txn = amount * nse_txn_pct / 100.0
+    sebi = amount * sebi_pct / 100.0
+    stt = (amount * stt_sell_pct / 100.0) if not is_buy else 0.0
+    stamp = (amount * stamp_buy_pct / 100.0) if is_buy else 0.0
+    gst = (brokerage_per_order + nse_txn + sebi) * gst_pct / 100.0
+    return brokerage_per_order + stt + nse_txn + sebi + stamp + gst
+
+
 def estimate_roundtrip_charges(
     entry_amount: Optional[float],
     exit_amount: Optional[float],
     brokerage_per_order: float = 20.0,
     rate_pct: float = 0.1,
+    *,
+    side: str = "BUY",
+    stt_sell_pct: float = 0.15,
+    nse_txn_pct: float = 0.03553,
+    sebi_pct: float = 0.0001,
+    stamp_buy_pct: float = 0.003,
+    gst_pct: float = 18.0,
 ) -> Optional[float]:
-    """Return estimated brokerage + statutory charges for both entry and exit orders."""
+    """Return estimated brokerage + STT + NSE txn + SEBI + stamp duty + GST for entry (and non-zero exit)."""
     if entry_amount is None:
         return None
-    entry_chg = brokerage_per_order + (entry_amount * rate_pct / 100.0)
-    exit_val = exit_amount if (exit_amount is not None and exit_amount > 0) else 0.0
-    exit_chg = (brokerage_per_order + (exit_val * rate_pct / 100.0)) if exit_val > 0 else 0.0
-    return round(entry_chg + exit_chg, 2)
+    norm_side = (side or "BUY").strip().upper()
+    if norm_side not in ("BUY", "SELL"):
+        raise ValueError(f"Invalid side: {side!r}. Expected 'BUY' or 'SELL'.")
+    entry_is_buy = norm_side == "BUY"
+    total = _order_charges(
+        entry_amount,
+        entry_is_buy,
+        brokerage_per_order=brokerage_per_order,
+        stt_sell_pct=stt_sell_pct,
+        nse_txn_pct=nse_txn_pct,
+        sebi_pct=sebi_pct,
+        stamp_buy_pct=stamp_buy_pct,
+        gst_pct=gst_pct,
+    )
+    if exit_amount is not None and exit_amount > 0:
+        total += _order_charges(
+            exit_amount,
+            not entry_is_buy,
+            brokerage_per_order=brokerage_per_order,
+            stt_sell_pct=stt_sell_pct,
+            nse_txn_pct=nse_txn_pct,
+            sebi_pct=sebi_pct,
+            stamp_buy_pct=stamp_buy_pct,
+            gst_pct=gst_pct,
+        )
+    return round(total, 2)
 
 
 def beyond_be_target(

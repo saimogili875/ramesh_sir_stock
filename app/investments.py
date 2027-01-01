@@ -404,6 +404,31 @@ def serialize_investments_payload(
                 inv.lot_size,
                 inv.margin,
             )
+        elif inv.status == "EXPIRED":
+            exp_snap = next((s for s in inv_snaps if s["date"] == inv.expiry), None)
+            if exp_snap is not None and exp_snap["stock_price"] is not None:
+                exp_close = float(exp_snap["stock_price"])
+                settlement = (
+                    max(exp_close - inv.strike, 0.0)
+                    if inv.option_type == "CE"
+                    else max(inv.strike - exp_close, 0.0)
+                )
+                current_price = round(settlement, 2)
+                current_stock_price = exp_close
+                current_date = inv.expiry
+                current_pnl, current_pnl_pct = investment_pnl(
+                    inv.side,
+                    inv.entry_price,
+                    settlement,
+                    inv.lots,
+                    inv.lot_size,
+                    inv.margin,
+                )
+            else:
+                current_price = None
+                current_pnl = None
+                current_pnl_pct = None
+                current_date = inv.expiry
 
         items.append(
             {

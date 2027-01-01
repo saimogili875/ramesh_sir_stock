@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime as _dt, timedelta as _td
+from zoneinfo import ZoneInfo as _ZI
+_TODAY_IST = _dt.now(_ZI("Asia/Kolkata")).date()
+FUTURE_EXP = (_TODAY_IST + _td(days=20)).isoformat()
+FUTURE_EXP_2 = (_TODAY_IST + _td(days=48)).isoformat()
+PAST_TD = (_TODAY_IST - _td(days=1) if _TODAY_IST.weekday() not in (0, 6) else _TODAY_IST - _td(days=3)).isoformat()
+
 import socket
 import threading
 import time
@@ -57,8 +64,8 @@ def test_suspect_price_below_intrinsic_excluded_from_qualified(client: TestClien
     client.post(
         "/api/stocks/manual",
         json=[
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1120, "option_type": "CE", "ltp": 17.65, "spot_price": 1272.0, "lot_size": 500},
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1450, "option_type": "CE", "ltp": 40.0, "spot_price": 1272.0, "lot_size": 500},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1120, "option_type": "CE", "ltp": 17.65, "spot_price": 1272.0, "lot_size": 500},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1450, "option_type": "CE", "ltp": 40.0, "spot_price": 1272.0, "lot_size": 500},
         ],
     )
     res = client.get(
@@ -81,13 +88,13 @@ def test_min_ltp_min_oi_stale_filters_and_roi_warn(client: TestClient, monkeypat
         "/api/stocks/manual",
         json=[
             # Filtered by min_ltp=1.0
-            {"symbol": "STK1", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 0.5, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": fresh_time},
+            {"symbol": "STK1", "expiry": FUTURE_EXP, "strike": 1500, "option_type": "CE", "ltp": 0.5, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": fresh_time},
             # Filtered by min_oi=1000
-            {"symbol": "STK2", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 20.0, "spot_price": 1200.0, "lot_size": 500, "oi": 200, "last_trade_time": fresh_time},
+            {"symbol": "STK2", "expiry": FUTURE_EXP, "strike": 1500, "option_type": "CE", "ltp": 20.0, "spot_price": 1200.0, "lot_size": 500, "oi": 200, "last_trade_time": fresh_time},
             # Filtered by stale_minutes=15 ONLY when market is open
-            {"symbol": "STK3", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 20.0, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": stale_time},
+            {"symbol": "STK3", "expiry": FUTURE_EXP, "strike": 1500, "option_type": "CE", "ltp": 20.0, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": stale_time},
             # Passes all + ROI > 300% -> roi_warn=True
-            {"symbol": "STK4", "expiry": "2026-12-31", "strike": 1350, "option_type": "CE", "ltp": 10.0, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": fresh_time},
+            {"symbol": "STK4", "expiry": FUTURE_EXP, "strike": 1350, "option_type": "CE", "ltp": 10.0, "spot_price": 1200.0, "lot_size": 500, "oi": 5000, "last_trade_time": fresh_time},
         ],
     )
 
@@ -115,7 +122,7 @@ def test_min_ltp_min_oi_stale_filters_and_roi_warn(client: TestClient, monkeypat
 def test_hot_tier_capped_at_hot_max_stocks(client: TestClient, monkeypatch):
     monkeypatch.setattr(main_module, "settings", replace(main_module.settings, hot_max_stocks=3))
     rows = [
-        {"symbol": f"SYM{i:02d}", "expiry": "2026-12-31", "strike": 1150, "option_type": "CE", "ltp": 20.0 + i, "spot_price": 1000.0, "lot_size": 100}
+        {"symbol": f"SYM{i:02d}", "expiry": FUTURE_EXP, "strike": 1150, "option_type": "CE", "ltp": 20.0 + i, "spot_price": 1000.0, "lot_size": 100}
         for i in range(6)
     ]
     client.post("/api/stocks/manual", json=rows)
@@ -128,7 +135,7 @@ def test_hot_tier_capped_at_hot_max_stocks(client: TestClient, monkeypatch):
 def test_buy_regression_and_est_charges(client: TestClient):
     client.post(
         "/api/stocks/manual",
-        json={"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1400, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500},
+        json={"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1400, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500},
     )
     base = client.get("/api/stocks/options", params={"symbol": "RELIANCE", "target_price": 1600, "classification": "ALL"}).json()
     row = base["rows"][0]
@@ -139,11 +146,11 @@ def test_buy_regression_and_est_charges(client: TestClient):
         "/api/stocks/options",
         params={"symbol": "RELIANCE", "target_price": 1600, "classification": "ALL", "include_charges": "true"},
     ).json()
-    # Entry (22500*0.1% + 20 = 42.5) + Exit (100000*0.1% + 20 = 120.0) = 162.5
+    from app.calc import estimate_roundtrip_charges
     chg_row = with_chg["rows"][0]
-    assert chg_row["est_charges"] == 162.5
-    assert chg_row["total_cost_with_charges"] == 22662.5
-    assert chg_row["net_profit"] == round(chg_row["profit_at_target"] - 162.5, 2)
+    assert chg_row["est_charges"] == estimate_roundtrip_charges(22500.0, 100000.0, side="BUY")
+    assert chg_row["total_cost_with_charges"] == round(22500.0 + chg_row["est_charges"], 2)
+    assert chg_row["net_profit"] == round(chg_row["profit_at_target"] - chg_row["est_charges"], 2)
     assert chg_row["net_roi_pct"] == round(chg_row["net_profit"] / 22500.0 * 100.0, 2)
     assert chg_row["margin_source"] == "premium"
 
@@ -238,15 +245,15 @@ def test_target_2_decimals_profit_beyond_be_thin_edge_and_counts(client: TestCli
     client.post(
         "/api/stocks/manual",
         json=[
-            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 2800, "option_type": "CE", "ltp": 100.0, "spot_price": 2604.92, "lot_size": 500},
-            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 2300, "option_type": "PE", "ltp": 80.0, "spot_price": 2604.92, "lot_size": 500},
-            {"symbol": "INFY", "expiry": "2026-12-31", "strike": 1500, "option_type": "CE", "ltp": 30.0, "spot_price": 1400.0, "lot_size": None},
+            {"symbol": "TCS", "expiry": FUTURE_EXP, "strike": 2800, "option_type": "CE", "ltp": 100.0, "spot_price": 2604.92, "lot_size": 500},
+            {"symbol": "TCS", "expiry": FUTURE_EXP, "strike": 2300, "option_type": "PE", "ltp": 80.0, "spot_price": 2604.92, "lot_size": 500},
+            {"symbol": "INFY", "expiry": FUTURE_EXP, "strike": 1500, "option_type": "CE", "ltp": 30.0, "spot_price": 1400.0, "lot_size": None},
         ],
     )
 
     fixed = client.get(
         "/api/stocks/options",
-        params={"expiry": "2026-12-31", "default_move_pct": 15, "target_mode": "fixed"},
+        params={"expiry": FUTURE_EXP, "default_move_pct": 15, "target_mode": "fixed"},
     ).json()
     assert fixed["total_matching"] == 3
     assert sum(fixed["counts"].values()) == fixed["total_matching"]
@@ -266,11 +273,11 @@ def test_target_2_decimals_profit_beyond_be_thin_edge_and_counts(client: TestCli
     # Beyond-BE mode: ROI is independent of default_move_pct
     b1 = client.get(
         "/api/stocks/options",
-        params={"expiry": "2026-12-31", "default_move_pct": 10, "target_mode": "beyond_be", "extra_move_pct": 5},
+        params={"expiry": FUTURE_EXP, "default_move_pct": 10, "target_mode": "beyond_be", "extra_move_pct": 5},
     ).json()
     b2 = client.get(
         "/api/stocks/options",
-        params={"expiry": "2026-12-31", "default_move_pct": 30, "target_mode": "beyond_be", "extra_move_pct": 5},
+        params={"expiry": FUTURE_EXP, "default_move_pct": 30, "target_mode": "beyond_be", "extra_move_pct": 5},
     ).json()
     r1 = {(r["symbol"], r["option_type"]): r["roi_pct"] for r in b1["rows"]}
     r2 = {(r["symbol"], r["option_type"]): r["roi_pct"] for r in b2["rows"]}
@@ -298,13 +305,13 @@ def test_data_incomplete_and_poller_exception_recording(client: TestClient, monk
                 eq_instrument_key="NSE_EQ|INE467B01029",
                 lot_size=175,
                 contracts_by_expiry={
-                    "2026-12-31": [StockContract("TCS", "2026-12-31", 4000.0, "CE", "NSE_FO|1", 175)]
+                    FUTURE_EXP: [StockContract("TCS", FUTURE_EXP, 4000.0, "CE", "NSE_FO|1", 175)]
                 },
-                strikes_by_expiry={"2026-12-31": [4000.0]},
+                strikes_by_expiry={FUTURE_EXP: [4000.0]},
             )
         },
-        expiries=["2026-12-31"],
-        nearest_expiry="2026-12-31",
+        expiries=[FUTURE_EXP],
+        nearest_expiry=FUTURE_EXP,
     )
     # Keep the background loop from overwriting the poller state under test
     async def idle_tick(db, now, next_nifty_at, next_stocks_at):
@@ -345,8 +352,8 @@ def test_be_max_buy_filter_and_badge_tooltip(client: TestClient):
     client.post(
         "/api/stocks/manual",
         json=[
-            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4300, "option_type": "CE", "ltp": 100.0, "spot_price": 4000.0, "lot_size": 175},
-            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4500, "option_type": "CE", "ltp": 30.0, "spot_price": 4000.0, "lot_size": 175},
+            {"symbol": "TCS", "expiry": FUTURE_EXP, "strike": 4300, "option_type": "CE", "ltp": 100.0, "spot_price": 4000.0, "lot_size": 175},
+            {"symbol": "TCS", "expiry": FUTURE_EXP, "strike": 4500, "option_type": "CE", "ltp": 30.0, "spot_price": 4000.0, "lot_size": 175},
         ],
     )
     # 4300 CE: BE=4400, BE%=10.0% <= be_max(11.0), ROI=200% <= 300% -> QUALIFIED
@@ -374,7 +381,7 @@ def test_simplified_screener_formulas_and_reverification(client: TestClient, mon
         json=[
             {
                 "symbol": "TESTSTK",
-                "expiry": "2026-12-31",
+                "expiry": FUTURE_EXP,
                 "strike": 1090,
                 "option_type": "CE",
                 "ltp": 20.0,
@@ -384,7 +391,7 @@ def test_simplified_screener_formulas_and_reverification(client: TestClient, mon
             },
             {
                 "symbol": "TESTSTK",
-                "expiry": "2026-12-31",
+                "expiry": FUTURE_EXP,
                 "strike": 910,
                 "option_type": "PE",
                 "ltp": 20.0,
@@ -414,8 +421,10 @@ def test_simplified_screener_formulas_and_reverification(client: TestClient, mon
         assert row["roi_pct"] == 200.0
         assert row["profit_at_target"] == 20000.0
         assert row["margin"] == 10000.0  # Cost = LTP * lot without charges added
-        assert row["net_profit"] == 19920.0
-        assert row["net_roi_pct"] == 199.2
+        from app.calc import estimate_roundtrip_charges
+        expected_buy_chg = estimate_roundtrip_charges(10000.0, 30000.0, side="BUY")
+        assert row["net_profit"] == round(20000.0 - expected_buy_chg, 2)
+        assert row["net_roi_pct"] == round((20000.0 - expected_buy_chg) / 10000.0 * 100.0, 2)
         assert row["classification"] == "QUALIFIED"
         # Reverify V = P * (1 + ROI/100)
         from app.calc import value_at_target
@@ -451,8 +460,10 @@ def test_simplified_screener_formulas_and_reverification(client: TestClient, mon
         assert row["roi_pct"] == 6.67
         assert row["profit_at_target"] == 10000.0
         assert row["margin"] == 150000.0
-        assert row["net_profit"] == 9970.0
-        assert row["net_roi_pct"] == 6.65
+        from app.calc import estimate_roundtrip_charges
+        expected_sell_chg = estimate_roundtrip_charges(10000.0, 0.0, side="SELL")
+        assert row["net_profit"] == round(10000.0 - expected_sell_chg, 2)
+        assert row["net_roi_pct"] == round((10000.0 - expected_sell_chg) / 150000.0 * 100.0, 2)
         assert row["classification"] == "QUALIFIED"
         # Reverify V = P - profit / L
         from app.calc import value_at_target

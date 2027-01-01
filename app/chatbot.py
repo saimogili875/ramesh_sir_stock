@@ -25,7 +25,7 @@ from app.calc import (
 )
 from app.config import settings
 from app.investments import serialize_investments_payload
-from app.market_hours import IST, is_market_open, market_status_label
+from app.market_hours import IST, is_market_open, is_price_old, market_status_label
 from app.models import (
     Investment,
     PendingChatAction,
@@ -224,13 +224,20 @@ def _get_dashboard_summary(
                 r.ltp * r.lot_size,
                 exit_amt,
                 brokerage_per_order=settings.charges_brokerage_per_order,
-                rate_pct=settings.charges_rate_pct,
+                side=norm_side,
+                stt_sell_pct=settings.charges_stt_sell_pct,
+                nse_txn_pct=settings.charges_nse_txn_pct,
+                sebi_pct=settings.charges_sebi_pct,
+                stamp_buy_pct=settings.charges_stamp_buy_pct,
+                gst_pct=settings.charges_gst_pct,
             )
             net_prof_raw = profit_val - charges
             net_profit_val = round(net_prof_raw, 2)
             net_roi_raw = net_prof_raw / margin * 100.0
             net_roi_val = round(net_roi_raw, 2)
 
+        is_old = is_price_old(r.updated_at, stale_minutes=settings.stale_minutes)
+        roi_warn = bool(metrics["roi_pct"] is not None and metrics["roi_pct"] > settings.roi_warn_pct)
         cls = classify_option(
             b_pct_raw,
             net_roi_raw if net_roi_raw is not None else roi_raw,
@@ -240,17 +247,20 @@ def _get_dashboard_summary(
             margin=margin,
             be_max=settings.be_max_pct,
         )
+        if cls == "QUALIFIED" and (is_old or roi_warn):
+            cls = "PARTIAL"
         if cls == "QUALIFIED":
             qualified_count += 1
         eff_roi = net_roi_val if net_roi_val is not None else metrics["roi_pct"]
         eff_prof = net_profit_val if net_profit_val is not None else profit_val
         label = f"{r.symbol} {int(r.strike) if r.strike == int(r.strike) else r.strike} {r.option_type}"
-        if eff_roi is not None and (best_roi_pct is None or eff_roi > best_roi_pct):
-            best_roi_pct = eff_roi
-            best_roi_label = label
-        if eff_prof is not None and (best_net_profit is None or eff_prof > best_net_profit):
-            best_net_profit = eff_prof
-            best_net_profit_label = label
+        if not (is_old or roi_warn):
+            if eff_roi is not None and (best_roi_pct is None or eff_roi > best_roi_pct):
+                best_roi_pct = eff_roi
+                best_roi_label = label
+            if eff_prof is not None and (best_net_profit is None or eff_prof > best_net_profit):
+                best_net_profit = eff_prof
+                best_net_profit_label = label
 
         computed.append(
             {

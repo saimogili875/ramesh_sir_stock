@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime as _dt, timedelta as _td
+from zoneinfo import ZoneInfo as _ZI
+_TODAY_IST = _dt.now(_ZI("Asia/Kolkata")).date()
+FUTURE_EXP = (_TODAY_IST + _td(days=20)).isoformat()
+FUTURE_EXP_2 = (_TODAY_IST + _td(days=48)).isoformat()
+PAST_TD = (_TODAY_IST - _td(days=1) if _TODAY_IST.weekday() not in (0, 6) else _TODAY_IST - _td(days=3)).isoformat()
+
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -319,7 +326,7 @@ def test_stocks_screener_page_and_api(client: TestClient):
         json=[
             {
                 "symbol": "RELIANCE",
-                "expiry": "2026-12-31",
+                "expiry": FUTURE_EXP,
                 "strike": 1400,
                 "option_type": "CE",
                 "ltp": 55.0,
@@ -328,7 +335,7 @@ def test_stocks_screener_page_and_api(client: TestClient):
             },
             {
                 "symbol": "RELIANCE",
-                "expiry": "2026-12-31",
+                "expiry": FUTURE_EXP,
                 "strike": 1300,
                 "option_type": "PE",
                 "ltp": 38.0,
@@ -337,7 +344,7 @@ def test_stocks_screener_page_and_api(client: TestClient):
             },
             {
                 "symbol": "HDFCBANK",
-                "expiry": "2026-12-31",
+                "expiry": FUTURE_EXP,
                 "strike": 1800,
                 "option_type": "CE",
                 "ltp": None,
@@ -366,8 +373,8 @@ def test_stocks_spot_override_directional_target_and_null_ltp(client: TestClient
     client.post(
         "/api/stocks/manual",
         json=[
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1400, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500},
-            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 3400, "option_type": "PE", "ltp": 50.0, "spot_price": 4000.0, "lot_size": 175},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1400, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500},
+            {"symbol": "TCS", "expiry": FUTURE_EXP, "strike": 3400, "option_type": "PE", "ltp": 50.0, "spot_price": 4000.0, "lot_size": 175},
         ],
     )
 
@@ -393,7 +400,7 @@ def test_stocks_spot_override_directional_target_and_null_ltp(client: TestClient
     # 3) Null LTP update does not erase existing LTP
     client.post(
         "/api/stocks/manual",
-        json={"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1400, "option_type": "CE", "ltp": None, "lot_size": 500},
+        json={"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1400, "option_type": "CE", "ltp": None, "lot_size": 500},
     )
     after_null = client.get("/api/stocks/options", params={"symbol": "RELIANCE"}).json()
     assert after_null["rows"][0]["ltp"] == 45.0
@@ -403,10 +410,10 @@ def test_stocks_missing_lot_size_two_expiries_filters_and_xss(client: TestClient
     client.post(
         "/api/stocks/manual",
         json=[
-            {"symbol": "INFY", "expiry": "2026-12-31", "strike": 1900, "option_type": "CE", "ltp": 40.0, "spot_price": 1800.0, "lot_size": None},
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1400, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500},
-            {"symbol": "RELIANCE", "expiry": "2027-01-28", "strike": 1400, "option_type": "CE", "ltp": 75.0, "spot_price": 1280.0, "lot_size": 500},
-            {"symbol": "<img src=x onerror=alert(1)>", "expiry": "2026-12-31", "strike": 100, "option_type": "CE", "ltp": 10.0, "spot_price": 100.0, "lot_size": 100},
+            {"symbol": "INFY", "expiry": FUTURE_EXP, "strike": 1900, "option_type": "CE", "ltp": 40.0, "spot_price": 1800.0, "lot_size": None},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1400, "option_type": "CE", "ltp": 45.0, "spot_price": 1280.0, "lot_size": 500},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP_2, "strike": 1400, "option_type": "CE", "ltp": 75.0, "spot_price": 1280.0, "lot_size": 500},
+            {"symbol": "<img src=x onerror=alert(1)>", "expiry": FUTURE_EXP, "strike": 100, "option_type": "CE", "ltp": 10.0, "spot_price": 100.0, "lot_size": 100},
         ],
     )
 
@@ -419,12 +426,12 @@ def test_stocks_missing_lot_size_two_expiries_filters_and_xss(client: TestClient
     # Same strike with two expiries returns two distinct rows when expiry=ALL
     rel_all = client.get("/api/stocks/options", params={"symbol": "RELIANCE", "expiry": "ALL"}).json()
     assert len(rel_all["rows"]) == 2
-    assert {r["expiry"] for r in rel_all["rows"]} == {"2026-12-31", "2027-01-28"}
+    assert {r["expiry"] for r in rel_all["rows"]} == {FUTURE_EXP, FUTURE_EXP_2}
 
     # Counts match filtered rows (max_cost=25000 keeps RELIANCE 1400 CE cost=22500 and <img...> cost=1000, excludes INFY None)
     filtered = client.get(
         "/api/stocks/options",
-        params={"expiry": "2026-12-31", "option_type": "CE", "max_cost": 25000},
+        params={"expiry": FUTURE_EXP, "option_type": "CE", "max_cost": 25000},
     ).json()
     assert filtered["total_matching"] == len(filtered["rows"])
     assert sum(filtered["counts"].values()) == filtered["total_matching"]
@@ -483,7 +490,7 @@ def test_nifty_lot_size_from_instruments_with_env_fallback(client: TestClient):
             "instrument_type": "CE",
             "underlying_type": "INDEX",
             "underlying_symbol": "NIFTY",
-            "expiry": "2026-12-31",
+            "expiry": FUTURE_EXP,
             "strike_price": 25800,
             "lot_size": 75,
             "instrument_key": "NSE_FO|NIFTY_CE",

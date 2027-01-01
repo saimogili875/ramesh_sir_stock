@@ -1,3 +1,9 @@
+from datetime import datetime as _dt, timedelta as _td
+from zoneinfo import ZoneInfo as _ZI
+_TODAY_IST = _dt.now(_ZI("Asia/Kolkata")).date()
+FUTURE_EXP = (_TODAY_IST + _td(days=20)).isoformat()
+FUTURE_EXP_2 = (_TODAY_IST + _td(days=48)).isoformat()
+PAST_TD = (_TODAY_IST - _td(days=1) if _TODAY_IST.weekday() not in (0, 6) else _TODAY_IST - _td(days=3)).isoformat()
 from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
@@ -32,21 +38,21 @@ def _make_memory_db():
 
 def _setup_universe():
     u = StockUniverse(
-        expiries=["2026-12-31"],
-        nearest_expiry="2026-12-31",
+        expiries=[FUTURE_EXP],
+        nearest_expiry=FUTURE_EXP,
     )
     u.stocks["INFY"] = StockUniverseEntry(
         symbol="INFY",
         eq_instrument_key="NSE_EQ|INE009A01021",
         lot_size=400,
         contracts_by_expiry={
-            "2026-12-31": [
-                StockContract("INFY", "2026-12-31", 1120.0, "CE", "NSE_FO|INFY_CE", 400),
-                StockContract("INFY", "2026-12-31", 880.0, "PE", "NSE_FO|INFY_PE", 400),
-                StockContract("INFY", "2026-12-31", 1200.0, "CE", "NSE_FO|INFY_ZERO", 400),
+            FUTURE_EXP: [
+                StockContract("INFY", FUTURE_EXP, 1120.0, "CE", "NSE_FO|INFY_CE", 400),
+                StockContract("INFY", FUTURE_EXP, 880.0, "PE", "NSE_FO|INFY_PE", 400),
+                StockContract("INFY", FUTURE_EXP, 1200.0, "CE", "NSE_FO|INFY_ZERO", 400),
             ]
         },
-        strikes_by_expiry={"2026-12-31": [880.0, 1120.0, 1200.0]},
+        strikes_by_expiry={FUTURE_EXP: [880.0, 1120.0, 1200.0]},
     )
     return u
 
@@ -54,7 +60,7 @@ def _setup_universe():
 def test_list_past_trading_dates_skips_weekends_and_holidays():
     # 2026-12-25 is Christmas (NSE holiday); 2026-12-26/27 are weekend.
     now = datetime(2026, 12, 25, 16, 0, tzinfo=IST)
-    dates = list_past_trading_dates(expiry="2026-12-31", days_back=5, now_ist=now)
+    dates = list_past_trading_dates(expiry=FUTURE_EXP, days_back=5, now_ist=now)
     assert "2026-12-25" not in dates
     assert "2026-12-24" in dates
     for d in dates:
@@ -81,13 +87,13 @@ def test_historical_ce_pe_buy_sell_and_caching(monkeypatch):
     async def fake_v3(token, instrument_key, from_date, to_date, client=None):
         v3_calls.append((instrument_key, from_date))
         if instrument_key == "NSE_EQ|INE009A01021":
-            return {"2026-12-24": (1000.0, 100000)}, None
+            return {PAST_TD: (1000.0, 100000)}, None
         if instrument_key == "NSE_FO|INFY_CE":
-            return {"2026-12-24": (20.0, 500)}, None
+            return {PAST_TD: (20.0, 500)}, None
         if instrument_key == "NSE_FO|INFY_PE":
-            return {"2026-12-24": (20.0, 400)}, None
+            return {PAST_TD: (20.0, 400)}, None
         if instrument_key == "NSE_FO|INFY_ZERO":
-            return {"2026-12-24": (5.0, 0)}, None  # zero volume -> No trade
+            return {PAST_TD: (5.0, 0)}, None  # zero volume -> No trade
         return {}, None
 
     monkeypatch.setattr(hist_mod, "fetch_daily_candles_v3", fake_v3)
@@ -116,8 +122,8 @@ def test_historical_ce_pe_buy_sell_and_caching(monkeypatch):
                 "/api/stocks/options",
                 params={
                     "symbol": "INFY",
-                    "expiry": "2026-12-31",
-                    "data_date": "2026-12-24",
+                    "expiry": FUTURE_EXP,
+                    "data_date": PAST_TD,
                     "side": "BUY",
                     "be_min": 10,
                     "roi_min": 6,
@@ -127,7 +133,7 @@ def test_historical_ce_pe_buy_sell_and_caching(monkeypatch):
             )
             assert res_buy.status_code == 200
             data_buy = res_buy.json()
-            assert data_buy["data_date"] == "2026-12-24"
+            assert data_buy["data_date"] == PAST_TD
             assert "today's live lot sizes" in (data_buy["lot_size_note"] or "")
 
             by_key = {(r["strike"], r["option_type"]): r for r in data_buy["rows"]}
@@ -159,8 +165,8 @@ def test_historical_ce_pe_buy_sell_and_caching(monkeypatch):
                 "/api/stocks/options",
                 params={
                     "symbol": "INFY",
-                    "expiry": "2026-12-31",
-                    "data_date": "2026-12-24",
+                    "expiry": FUTURE_EXP,
+                    "data_date": PAST_TD,
                     "side": "BUY",
                 },
             )
@@ -172,8 +178,8 @@ def test_historical_ce_pe_buy_sell_and_caching(monkeypatch):
                 "/api/stocks/options",
                 params={
                     "symbol": "INFY",
-                    "expiry": "2026-12-31",
-                    "data_date": "2026-12-24",
+                    "expiry": FUTURE_EXP,
+                    "data_date": PAST_TD,
                     "side": "SELL",
                     "classification": "ALL",
                 },
@@ -186,11 +192,11 @@ def test_historical_ce_pe_buy_sell_and_caching(monkeypatch):
             # 4) Save SELL margin for 2026-12-24 -> SELL ROI & Net ROI computed
             db = SessionLocal()
             save_sell_margin_snapshot(
-                db, "INFY", "2026-12-31", 1120.0, "CE", "2026-12-24", 100000.0,
+                db, "INFY", FUTURE_EXP, 1120.0, "CE", PAST_TD, 100000.0,
                 fetched_at=datetime(2026, 12, 24, 10, 5, tzinfo=timezone.utc),
             )
             save_sell_margin_snapshot(
-                db, "INFY", "2026-12-31", 880.0, "PE", "2026-12-24", 100000.0,
+                db, "INFY", FUTURE_EXP, 880.0, "PE", PAST_TD, 100000.0,
                 fetched_at=datetime(2026, 12, 24, 10, 5, tzinfo=timezone.utc),
             )
             db.commit()
@@ -200,8 +206,8 @@ def test_historical_ce_pe_buy_sell_and_caching(monkeypatch):
                 "/api/stocks/options",
                 params={
                     "symbol": "INFY",
-                    "expiry": "2026-12-31",
-                    "data_date": "2026-12-24",
+                    "expiry": FUTURE_EXP,
+                    "data_date": PAST_TD,
                     "side": "SELL",
                     "include_charges": "true",
                     "classification": "ALL",
@@ -248,7 +254,7 @@ def test_all_stocks_historical_job_never_returns_partial_as_complete(monkeypatch
     stock_poller.universe = _setup_universe()
 
     # Simulate an in-progress All Stocks job (1 of 5)
-    hist_job.key = "2026-12-31|2026-12-24"
+    hist_job.key = f"{FUTURE_EXP}|{PAST_TD}"
     hist_job.running = True
     hist_job.done = 1
     hist_job.total = 5
@@ -260,7 +266,7 @@ def test_all_stocks_historical_job_never_returns_partial_as_complete(monkeypatch
             authenticate_client(client)
             res = client.get(
                 "/api/stocks/options",
-                params={"expiry": "2026-12-31", "data_date": "2026-12-24"},
+                params={"expiry": FUTURE_EXP, "data_date": PAST_TD},
             )
             assert res.status_code == 200
             data = res.json()

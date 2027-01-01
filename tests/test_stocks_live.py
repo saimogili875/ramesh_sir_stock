@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime as _dt, timedelta as _td
+from zoneinfo import ZoneInfo as _ZI
+_TODAY_IST = _dt.now(_ZI("Asia/Kolkata")).date()
+FUTURE_EXP = (_TODAY_IST + _td(days=20)).isoformat()
+FUTURE_EXP_2 = (_TODAY_IST + _td(days=48)).isoformat()
+PAST_TD = (_TODAY_IST - _td(days=1) if _TODAY_IST.weekday() not in (0, 6) else _TODAY_IST - _td(days=3)).isoformat()
+
 import asyncio
 import gzip
 import json
@@ -46,8 +53,8 @@ def _sample_nse_items() -> list[dict]:
         {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "TCS", "instrument_key": "NSE_EQ|INE467B01029"},
         {"segment": "NSE_EQ", "instrument_type": "EQ", "trading_symbol": "INFY", "instrument_key": "NSE_EQ|INE009A01021"},
         # Index options (must be excluded)
-        {"segment": "NSE_FO", "instrument_type": "CE", "underlying_type": "INDEX", "underlying_symbol": "NIFTY", "expiry": "2026-12-31", "strike_price": 25800, "lot_size": 65, "instrument_key": "NSE_FO|NIFTY1"},
-        {"segment": "NSE_FO", "instrument_type": "PE", "underlying_type": "INDEX", "underlying_symbol": "BANKNIFTY", "expiry": "2026-12-31", "strike_price": 52000, "lot_size": 30, "instrument_key": "NSE_FO|BN1"},
+        {"segment": "NSE_FO", "instrument_type": "CE", "underlying_type": "INDEX", "underlying_symbol": "NIFTY", "expiry": FUTURE_EXP, "strike_price": 25800, "lot_size": 65, "instrument_key": "NSE_FO|NIFTY1"},
+        {"segment": "NSE_FO", "instrument_type": "PE", "underlying_type": "INDEX", "underlying_symbol": "BANKNIFTY", "expiry": FUTURE_EXP, "strike_price": 52000, "lot_size": 30, "instrument_key": "NSE_FO|BN1"},
     ]
     # Equity F&O options for RELIANCE (lot_size=500), TCS (lot_size=175), INFY (lot_size=400)
     for strike in range(1100, 1550, 50):
@@ -56,7 +63,7 @@ def _sample_nse_items() -> list[dict]:
             "instrument_type": "CE",
             "underlying_type": "EQUITY",
             "underlying_symbol": "RELIANCE",
-            "expiry": "2026-12-31",
+            "expiry": FUTURE_EXP,
             "strike_price": strike,
             "lot_size": 500,
             "instrument_key": f"NSE_FO|REL_CE_{strike}",
@@ -66,7 +73,7 @@ def _sample_nse_items() -> list[dict]:
             "instrument_type": "PE",
             "underlying_type": "EQUITY",
             "underlying_symbol": "RELIANCE",
-            "expiry": "2026-12-31",
+            "expiry": FUTURE_EXP,
             "strike_price": strike,
             "lot_size": 500,
             "instrument_key": f"NSE_FO|REL_PE_{strike}",
@@ -76,7 +83,7 @@ def _sample_nse_items() -> list[dict]:
         "instrument_type": "CE",
         "underlying_type": "EQUITY",
         "underlying_symbol": "TCS",
-        "expiry": "2026-12-31",
+        "expiry": FUTURE_EXP,
         "strike_price": 4500,
         "lot_size": 175,
         "instrument_key": "NSE_FO|TCS_CE_4500",
@@ -86,7 +93,7 @@ def _sample_nse_items() -> list[dict]:
         "instrument_type": "CE",
         "underlying_type": "EQUITY",
         "underlying_symbol": "INFY",
-        "expiry": "2026-12-31",
+        "expiry": FUTURE_EXP,
         "strike_price": 2000,
         "lot_size": 400,
         "instrument_key": "NSE_FO|INFY_CE_2000",
@@ -145,7 +152,7 @@ def test_instruments_parser_includes_supported_indices_and_reads_lot_size():
     assert universe.stocks["RELIANCE"].settlement_type == "physical"
     assert universe.stocks["RELIANCE"].lot_size == 500
     assert universe.stocks["TCS"].lot_size == 175
-    assert universe.nearest_expiry == "2026-12-31"
+    assert universe.nearest_expiry == FUTURE_EXP
 
 
 def test_instruments_cached_fallback_on_download_failure(tmp_path: Path):
@@ -297,10 +304,10 @@ def test_stocks_paging_search_and_two_ws_clients(client: TestClient):
     client.post(
         "/api/stocks/manual",
         json=[
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1400, "option_type": "CE", "ltp": 45, "spot_price": 1280, "lot_size": 500},
-            {"symbol": "RELIANCE", "expiry": "2026-12-31", "strike": 1450, "option_type": "CE", "ltp": 30, "spot_price": 1280, "lot_size": 500},
-            {"symbol": "TCS", "expiry": "2026-12-31", "strike": 4500, "option_type": "CE", "ltp": 80, "spot_price": 4000, "lot_size": 175},
-            {"symbol": "INFY", "expiry": "2026-12-31", "strike": 1800, "option_type": "PE", "ltp": 25, "spot_price": 1800, "lot_size": 400},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1400, "option_type": "CE", "ltp": 45, "spot_price": 1280, "lot_size": 500},
+            {"symbol": "RELIANCE", "expiry": FUTURE_EXP, "strike": 1450, "option_type": "CE", "ltp": 30, "spot_price": 1280, "lot_size": 500},
+            {"symbol": "TCS", "expiry": FUTURE_EXP, "strike": 4500, "option_type": "CE", "ltp": 80, "spot_price": 4000, "lot_size": 175},
+            {"symbol": "INFY", "expiry": FUTURE_EXP, "strike": 1800, "option_type": "PE", "ltp": 25, "spot_price": 1800, "lot_size": 400},
         ],
     )
 
@@ -366,6 +373,7 @@ def test_playwright_stocks_smoke():
 
             # Open + Manual / CSV and click Load Sample Stocks
             page.evaluate("document.getElementById('stock-toggle-entry-btn').click()")
+            page.once("dialog", lambda d: d.accept())
             page.click("#stock-sample-btn")
             page.wait_for_selector("#stock-tbody tr[data-key]", timeout=5000)
 

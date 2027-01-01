@@ -180,8 +180,8 @@ def test_loss_if_expires_worthless_buy_includes_entry_charges():
         res = client.get(f"/api/stocks/options?expiry={exp}&side=BUY&classification=ALL")
         assert res.status_code == 200
         row = res.json()["rows"][0]
-        # cost = 20 * 500 = 10000; entry charges = 20 + 0.1% * 10000 = 30 -> loss = 10030.0
-        assert row["loss_if_worthless"] == 10030.0
+        # cost = 20 * 500 = 10000; entry statutory charges = 28.10 -> loss = 10028.10
+        assert row["loss_if_worthless"] == 10028.1
     finally:
         stock_poller.universe = orig_universe
         app.dependency_overrides.clear()

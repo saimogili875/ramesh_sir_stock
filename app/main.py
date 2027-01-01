@@ -2715,7 +2715,12 @@ def _build_stock_options_response(
                     premium_amount,
                     0.0,
                     brokerage_per_order=settings.charges_brokerage_per_order,
-                    rate_pct=settings.charges_rate_pct,
+                    side="BUY",
+                    stt_sell_pct=settings.charges_stt_sell_pct,
+                    nse_txn_pct=settings.charges_nse_txn_pct,
+                    sebi_pct=settings.charges_sebi_pct,
+                    stamp_buy_pct=settings.charges_stamp_buy_pct,
+                    gst_pct=settings.charges_gst_pct,
                 )
                 if entry_chg_only is not None:
                     loss_if_worthless_val = round(premium_amount + entry_chg_only, 2)
@@ -2729,7 +2734,12 @@ def _build_stock_options_response(
                     premium_amount,
                     exit_amt,
                     brokerage_per_order=settings.charges_brokerage_per_order,
-                    rate_pct=settings.charges_rate_pct,
+                    side=norm_side,
+                    stt_sell_pct=settings.charges_stt_sell_pct,
+                    nse_txn_pct=settings.charges_nse_txn_pct,
+                    sebi_pct=settings.charges_sebi_pct,
+                    stamp_buy_pct=settings.charges_stamp_buy_pct,
+                    gst_pct=settings.charges_gst_pct,
                 )
                 if est_charges_val is not None:
                     if norm_side == "BUY":
@@ -3042,6 +3052,7 @@ async def _build_stock_historical_response(
     if all_expiries:
         selected_expiry = "ALL"
     selected_list = [x.strip() for x in norm_symbol.split(",") if x.strip()] if norm_symbol else []
+    is_single_symbol = len(selected_list) == 1
     # Candles are downloaded for one expiry at a time (API budget)
     fetch_expiry = (stock_poller.universe.nearest_expiry or "") if all_expiries else selected_expiry
     available_dates = list_past_trading_dates(expiry=fetch_expiry)
@@ -3065,7 +3076,7 @@ async def _build_stock_historical_response(
             symbols=symbols,
             selected_expiry=selected_expiry or None,
             expiries=expiries,
-            target_price=target_price if norm_symbol else None,
+            target_price=target_price if is_single_symbol else None,
             warning="Expired contracts need Upstox Plus",
             counts={"QUALIFIED": 0, "PARTIAL": 0, "REJECTED": 0, "NO DATA": 0},
             rows=[],
@@ -3159,7 +3170,7 @@ async def _build_stock_historical_response(
     for b in bars:
         entry = stock_poller.universe.stocks.get(b.symbol)
         eff_lot_size = entry.lot_size if entry else settings.lot_size
-        eff_spot = spot_override if (norm_symbol and spot_override is not None) else b.stock_close
+        eff_spot = spot_override if (is_single_symbol and spot_override is not None) else b.stock_close
         p_close = b.option_close
 
         if p_close is not None and p_close < min_ltp:
@@ -3201,25 +3212,16 @@ async def _build_stock_historical_response(
             if b.symbol in {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
             else default_move_pct
         )
-        if norm_symbol and target_price is not None:
-            row_target = target_price
-        elif norm_side == "SELL":
-            if norm_sell_scenario == "adverse":
-                row_target = (
-                    eff_spot * (1.0 + eff_move / 100.0)
-                    if b.option_type == "CE"
-                    else eff_spot * (1.0 - eff_move / 100.0)
-                )
-            else:
-                row_target = eff_spot
-        elif norm_target_mode == "beyond_be":
-            row_target = beyond_be_target(b.option_type, be, eff_spot, extra_move_pct)
+        if is_single_symbol and target_price is not None:
+            row_target: Optional[float] = round(target_price, 2)
+        elif norm_side == "SELL" and norm_sell_scenario == "flat":
+            row_target = round(eff_spot, 2)
+        elif norm_target_mode == "beyond_be" and be is not None:
+            raw_t = beyond_be_target(b.option_type, be, eff_spot, extra_move_pct)
+            row_target = round(raw_t, 2) if raw_t is not None else None
         else:
-            row_target = (
-                eff_spot * (1.0 + eff_move / 100.0)
-                if b.option_type == "CE"
-                else eff_spot * (1.0 - eff_move / 100.0)
-            )
+            factor = 1.0 + eff_move / 100.0 if b.option_type == "CE" else 1.0 - eff_move / 100.0
+            row_target = round(eff_spot * factor, 2)
 
         saved_margin_info = margin_map.get((b.symbol, b.expiry, b.strike, b.option_type))
         saved_margin = saved_margin_info[0] if saved_margin_info else None
@@ -3285,12 +3287,17 @@ async def _build_stock_historical_response(
         net_prof = None
         net_roi = None
         net_roi_raw = None
-        if include_charges and margin_val and margin_val > 0:
+        if include_charges and margin_val and margin_val > 0 and profit_val is not None:
             est_ch = estimate_roundtrip_charges(
                 entry_amount=p_close * eff_lot_size,
                 exit_amount=(val_at_target or 0.0) * eff_lot_size,
                 brokerage_per_order=settings.charges_brokerage_per_order,
-                rate_pct=settings.charges_rate_pct,
+                side=norm_side,
+                stt_sell_pct=settings.charges_stt_sell_pct,
+                nse_txn_pct=settings.charges_nse_txn_pct,
+                sebi_pct=settings.charges_sebi_pct,
+                stamp_buy_pct=settings.charges_stamp_buy_pct,
+                gst_pct=settings.charges_gst_pct,
             )
             total_cost = round(p_close * eff_lot_size + est_ch, 2) if norm_side == "BUY" else margin_val
             net_prof_raw = profit_val - est_ch
@@ -3304,24 +3311,36 @@ async def _build_stock_historical_response(
                 entry_amount=p_close * eff_lot_size,
                 exit_amount=0.0,
                 brokerage_per_order=settings.charges_brokerage_per_order,
-                rate_pct=settings.charges_rate_pct,
+                side="BUY",
+                stt_sell_pct=settings.charges_stt_sell_pct,
+                nse_txn_pct=settings.charges_nse_txn_pct,
+                sebi_pct=settings.charges_sebi_pct,
+                stamp_buy_pct=settings.charges_stamp_buy_pct,
+                gst_pct=settings.charges_gst_pct,
             )
             if entry_chg_only is not None:
                 loss_worthless = round(p_close * eff_lot_size + entry_chg_only, 2)
 
         roi_warn_hist = bool(metrics["roi_pct"] is not None and metrics["roi_pct"] > settings.roi_warn_pct)
-        classify_roi = net_roi_raw if (include_charges and net_roi_raw is not None) else roi_raw
-        cls_label = classify_option(
-            be_pct=be_pct_raw,
-            roi_pct=classify_roi,
-            be_min=be_min,
-            roi_min=roi_min,
-            side=norm_side,
-            margin=margin_val,
-            be_max=be_max,
-        )
-        if cls_label == "QUALIFIED" and roi_warn_hist:
-            cls_label = "PARTIAL"
+        price_quality_hist = "OK"
+        no_data_reason_hist: Optional[str] = None
+        if is_price_suspect(b.option_type, b.strike, p_close, eff_spot):
+            price_quality_hist = "SUSPECT"
+            cls_label = "NO DATA"
+            no_data_reason_hist = "price below intrinsic (stale or mismatched)"
+        else:
+            classify_roi = net_roi_raw if (include_charges and net_roi_raw is not None) else roi_raw
+            cls_label = classify_option(
+                be_pct=be_pct_raw,
+                roi_pct=classify_roi,
+                be_min=be_min,
+                roi_min=roi_min,
+                side=norm_side,
+                margin=margin_val,
+                be_max=be_max,
+            )
+            if cls_label == "QUALIFIED" and roi_warn_hist:
+                cls_label = "PARTIAL"
         computed_rows.append(
             StockOptionRowComputed(
                 id=b.id,
@@ -3343,12 +3362,15 @@ async def _build_stock_historical_response(
                 margin_source="saved" if norm_side == "SELL" else "premium",
                 margin_fetched_at=margin_ts,
                 classification=cls_label,
+                price_quality=price_quality_hist,
+                roi_warn=roi_warn_hist,
+                no_data_reason=no_data_reason_hist,
                 est_charges=est_ch,
                 total_cost_with_charges=total_cost,
                 loss_if_worthless=loss_worthless,
                 net_profit=net_prof,
                 net_roi_pct=net_roi,
-                target_used=round(row_target, 2),
+                target_used=row_target,
                 instrument_key=b.instrument_key,
                 updated_at=b.fetched_at,
             )
@@ -3406,7 +3428,7 @@ async def _build_stock_historical_response(
         symbols=symbols,
         selected_expiry=selected_expiry or None,
         expiries=expiries,
-        target_price=target_price if norm_symbol else None,
+        target_price=target_price if is_single_symbol else None,
         total_matching=total_matching,
         total_rows=total_rows,
         best_roi_pct=best_roi_pct,
@@ -3514,6 +3536,7 @@ async def _build_stock_options_response_with_margins(
 
     cache_key = (
         id(db.get_bind()),
+        market_open_now,
         symbol, expiry, target_price, spot_override, default_move_pct,
         index_default_move_pct, target_mode, extra_move_pct, be_min, be_max,
         roi_min, option_type, max_strike, max_cost, min_ltp, min_oi,
