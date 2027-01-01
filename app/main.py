@@ -361,7 +361,7 @@ async def poll_stocks_once(db: Session) -> None:
                         )
                     )
                 if upsert_items:
-                    _upsert_stock_rows(db, upsert_items, source="upstox")
+                    await asyncio.to_thread(_upsert_stock_rows_new_session, upsert_items, "upstox")
 
             stock_poller.warm_cursor = next_cursor
             stock_poller.last_fetch_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -873,7 +873,95 @@ def upsert_option_rows(
         count += 1
 
     db.commit()
+    _STOCK_RESPONSE_CACHE.clear()
     return count
+
+
+def _upsert_stock_rows_new_session(items: list[StockOptionRowIn], source: str = "upstox") -> int:
+    """Thread-safe helper that opens its own DB session to upsert stock rows."""
+    t_db = _open_db_session()
+    try:
+        return _upsert_stock_rows(t_db, items, source=source)
+    finally:
+        _close_db_session(t_db)
+
+
+_PENDING_QUOTE_KEYS: set[str] = set()
+_QUOTE_META_BY_KEY: dict[str, tuple[str, str, float, str]] = {}
+_QUOTE_REFRESH_TASK: Optional[asyncio.Task] = None
+_STOCK_RESPONSE_CACHE: dict[tuple, tuple[float, StockOptionsResponse]] = {}
+_INFLIGHT_STOCK_BUILDS: dict[tuple, asyncio.Task] = {}
+STOCK_RESPONSE_CACHE_TTL = 1.5
+
+
+async def _drain_quote_refresh(access_token: str) -> None:
+    """Background task that fetches Upstox quotes for queued keys without blocking requests."""
+    while _PENDING_QUOTE_KEYS:
+        batch = []
+        while _PENDING_QUOTE_KEYS and len(batch) < 50:
+            batch.append(_PENDING_QUOTE_KEYS.pop())
+        if not batch:
+            break
+        try:
+            quotes = await fetch_quotes_batch(access_token, batch)
+        except Exception as exc:
+            logger.debug("Background quote refresh error: %s", exc)
+            continue
+        if not quotes:
+            continue
+        upserts: list[StockOptionRowIn] = []
+        for k in batch:
+            q = quotes.get(k)
+            meta = _QUOTE_META_BY_KEY.get(k)
+            if q and meta:
+                sym, exp, strike, opt_type = meta
+                upserts.append(
+                    StockOptionRowIn(
+                        symbol=sym,
+                        expiry=exp,
+                        strike=strike,
+                        option_type=opt_type,
+                        ltp=q.get("ltp"),
+                        oi=q.get("oi"),
+                        volume=q.get("volume"),
+                        last_trade_time=q.get("last_trade_time"),
+                        instrument_key=k,
+                    )
+                )
+        if upserts:
+            try:
+                await asyncio.to_thread(_upsert_stock_rows_new_session, upserts, "upstox")
+            except Exception as exc:
+                logger.debug("Background quote upsert error: %s", exc)
+
+
+def _schedule_quote_refresh(access_token: str, keys: list[str]) -> None:
+    """Queue instrument keys for background Upstox quote refresh (single task, deduplicated)."""
+    global _QUOTE_REFRESH_TASK
+    if not access_token or not keys:
+        return
+    for k in keys:
+        if k:
+            _PENDING_QUOTE_KEYS.add(k)
+    if not _PENDING_QUOTE_KEYS:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _QUOTE_REFRESH_TASK is None or _QUOTE_REFRESH_TASK.done() or _QUOTE_REFRESH_TASK.get_loop() is not loop:
+        _QUOTE_REFRESH_TASK = loop.create_task(_drain_quote_refresh(access_token))
+
+
+def _build_stock_options_response_off_thread(**kwargs) -> tuple[StockOptionsResponse, list[str]]:
+    """Run _build_stock_options_response in a worker thread with its own DB session."""
+    stale_keys: list[str] = []
+    t_db = _open_db_session()
+    try:
+        resp = _build_stock_options_response(db=t_db, stale_keys_out=stale_keys, **kwargs)
+        return resp, stale_keys
+    finally:
+        _close_db_session(t_db)
 
 
 def _determine_atm_strike(
@@ -1908,6 +1996,7 @@ def clear_options(expiry: Optional[str] = Query(default=None), db: Session = Dep
         query = query.filter(OptionRow.expiry == expiry)
     deleted = query.delete()
     db.commit()
+    _STOCK_RESPONSE_CACHE.clear()
     return {"deleted": deleted}
 
 
@@ -2276,7 +2365,95 @@ def _upsert_stock_rows(db: Session, items: list[StockOptionRowIn], source: str =
             existing.updated_at = now
         count += 1
     db.commit()
+    _STOCK_RESPONSE_CACHE.clear()
     return count
+
+
+def _upsert_stock_rows_new_session(items: list[StockOptionRowIn], source: str = "upstox") -> int:
+    """Thread-safe helper that opens its own DB session to upsert stock rows."""
+    t_db = _open_db_session()
+    try:
+        return _upsert_stock_rows(t_db, items, source=source)
+    finally:
+        _close_db_session(t_db)
+
+
+_PENDING_QUOTE_KEYS: set[str] = set()
+_QUOTE_META_BY_KEY: dict[str, tuple[str, str, float, str]] = {}
+_QUOTE_REFRESH_TASK: Optional[asyncio.Task] = None
+_STOCK_RESPONSE_CACHE: dict[tuple, tuple[float, StockOptionsResponse]] = {}
+_INFLIGHT_STOCK_BUILDS: dict[tuple, asyncio.Task] = {}
+STOCK_RESPONSE_CACHE_TTL = 1.5
+
+
+async def _drain_quote_refresh(access_token: str) -> None:
+    """Background task that fetches Upstox quotes for queued keys without blocking requests."""
+    while _PENDING_QUOTE_KEYS:
+        batch = []
+        while _PENDING_QUOTE_KEYS and len(batch) < 50:
+            batch.append(_PENDING_QUOTE_KEYS.pop())
+        if not batch:
+            break
+        try:
+            quotes = await fetch_quotes_batch(access_token, batch)
+        except Exception as exc:
+            logger.debug("Background quote refresh error: %s", exc)
+            continue
+        if not quotes:
+            continue
+        upserts: list[StockOptionRowIn] = []
+        for k in batch:
+            q = quotes.get(k)
+            meta = _QUOTE_META_BY_KEY.get(k)
+            if q and meta:
+                sym, exp, strike, opt_type = meta
+                upserts.append(
+                    StockOptionRowIn(
+                        symbol=sym,
+                        expiry=exp,
+                        strike=strike,
+                        option_type=opt_type,
+                        ltp=q.get("ltp"),
+                        oi=q.get("oi"),
+                        volume=q.get("volume"),
+                        last_trade_time=q.get("last_trade_time"),
+                        instrument_key=k,
+                    )
+                )
+        if upserts:
+            try:
+                await asyncio.to_thread(_upsert_stock_rows_new_session, upserts, "upstox")
+            except Exception as exc:
+                logger.debug("Background quote upsert error: %s", exc)
+
+
+def _schedule_quote_refresh(access_token: str, keys: list[str]) -> None:
+    """Queue instrument keys for background Upstox quote refresh (single task, deduplicated)."""
+    global _QUOTE_REFRESH_TASK
+    if not access_token or not keys:
+        return
+    for k in keys:
+        if k:
+            _PENDING_QUOTE_KEYS.add(k)
+    if not _PENDING_QUOTE_KEYS:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _QUOTE_REFRESH_TASK is None or _QUOTE_REFRESH_TASK.done() or _QUOTE_REFRESH_TASK.get_loop() is not loop:
+        _QUOTE_REFRESH_TASK = loop.create_task(_drain_quote_refresh(access_token))
+
+
+def _build_stock_options_response_off_thread(**kwargs) -> tuple[StockOptionsResponse, list[str]]:
+    """Run _build_stock_options_response in a worker thread with its own DB session."""
+    stale_keys: list[str] = []
+    t_db = _open_db_session()
+    try:
+        resp = _build_stock_options_response(db=t_db, stale_keys_out=stale_keys, **kwargs)
+        return resp, stale_keys
+    finally:
+        _close_db_session(t_db)
 
 
 def _compute_best_kpis(
@@ -2340,6 +2517,7 @@ def _build_stock_options_response(
     margin_fetching: bool = False,
     margin_fetched: int = 0,
     margin_total: int = 0,
+    stale_keys_out: Optional[list[str]] = None,
 ) -> StockOptionsResponse:
     norm_side = side.strip().upper()
     if norm_side not in ("BUY", "SELL"):
@@ -2442,6 +2620,10 @@ def _build_stock_options_response(
             )
             if market_open_now and stale_minutes > 0 and (now_utc - ltt_utc) > timedelta(minutes=stale_minutes):
                 stale_hidden_count += 1
+                if r.instrument_key:
+                    _QUOTE_META_BY_KEY[r.instrument_key] = (r.symbol, r.expiry, r.strike, r.option_type)
+                    if stale_keys_out is not None and len(stale_keys_out) < 50:
+                        stale_keys_out.append(r.instrument_key)
                 continue
 
         is_single_symbol = len(selected_symbols_list) == 1
@@ -3327,52 +3509,25 @@ async def _build_stock_options_response_with_margins(
     historical_moves: dict[str, Optional[float]] = {}
 
     status = get_token_status(db)
-    need_preview = (norm_side == "SELL") or (norm_move_source == "historical") or (
-        is_market_open() and bool(status["token"]) and not status["needs_relogin"]
+    market_open_now = is_market_open()
+    has_token = bool(status["token"]) and not status["needs_relogin"]
+
+    cache_key = (
+        id(db.get_bind()),
+        symbol, expiry, target_price, spot_override, default_move_pct,
+        index_default_move_pct, target_mode, extra_move_pct, be_min, be_max,
+        roi_min, option_type, max_strike, max_cost, min_ltp, min_oi,
+        stale_minutes, include_charges, norm_move_source, classification,
+        norm_side, sell_scenario, search, sort, page, page_size,
     )
+    if norm_side == "BUY" and norm_move_source == "fixed":
+        cached = _STOCK_RESPONSE_CACHE.get(cache_key)
+        if cached is not None and (time.monotonic() - cached[0]) <= STOCK_RESPONSE_CACHE_TTL:
+            return cached[1]
 
-    # Page-only OI / volume / last_trade_time enrichment when missing
-    if is_market_open() and status["token"] and not status["needs_relogin"]:
-        # Ignore the stale filter here, so hidden rows get a new trade time
-        quote_rows = _build_stock_options_response(
-            db=db, symbol=symbol, expiry=expiry, target_price=target_price,
-            spot_override=spot_override, default_move_pct=default_move_pct,
-            index_default_move_pct=index_default_move_pct, target_mode=target_mode,
-            extra_move_pct=extra_move_pct, be_min=be_min, be_max=be_max, roi_min=roi_min,
-            option_type=option_type, max_strike=max_strike,
-            max_cost=None if norm_side == "SELL" else max_cost, min_ltp=min_ltp, min_oi=min_oi,
-            stale_minutes=0, include_charges=include_charges, move_source="fixed",
-            classification=None if norm_side == "SELL" else classification, side=side,
-            sell_scenario=sell_scenario, search=search, sort=sort, page=page, page_size=page_size,
-        ).rows[:page_size]
-        missing_quote_keys = [r.instrument_key for r in quote_rows if r.instrument_key]
-        if missing_quote_keys:
-            db.commit()  # release the database connection while waiting on Upstox
-            quotes = await fetch_quotes_batch(status["token"], missing_quote_keys)
-            if quotes:
-                quote_upserts = []
-                for r in quote_rows:
-                    q = quotes.get(r.instrument_key or "")
-                    if q:
-                        quote_upserts.append(
-                            StockOptionRowIn(
-                                symbol=r.symbol,
-                                expiry=r.expiry,
-                                strike=r.strike,
-                                option_type=r.option_type,
-                                ltp=q.get("ltp"),
-                                oi=q.get("oi"),
-                                volume=q.get("volume"),
-                                last_trade_time=q.get("last_trade_time"),
-                                instrument_key=r.instrument_key,
-                            )
-                        )
-                if quote_upserts:
-                    _upsert_stock_rows(db, quote_upserts, source="upstox")
-
-    if need_preview:
-        preview = _build_stock_options_response(
-            db=db,
+    async def _compute_once() -> StockOptionsResponse:
+        nonlocal span_margins, margin_reason, margin_fetching, margin_fetched, margin_total, historical_moves
+        build_kwargs = dict(
             symbol=symbol,
             expiry=expiry,
             target_price=target_price,
@@ -3386,23 +3541,62 @@ async def _build_stock_options_response_with_margins(
             roi_min=roi_min,
             option_type=option_type,
             max_strike=max_strike,
-            max_cost=None if norm_side == "SELL" else max_cost,
             min_ltp=min_ltp,
             min_oi=min_oi,
             stale_minutes=stale_minutes,
             include_charges=include_charges,
-            move_source="fixed",
-            classification=None if norm_side == "SELL" else classification,
+            classification=classification,
             side=side,
             sell_scenario=sell_scenario,
             search=search,
             sort=sort,
             page=page,
             page_size=page_size,
-            limit_page=False if norm_side == "SELL" else True,
         )
 
-        if norm_move_source == "historical" and status["token"] and not status["needs_relogin"]:
+        # Fast path for BUY (fixed move): 1 off-thread build, zero waiting on Upstox
+        if norm_side == "BUY" and norm_move_source == "fixed":
+            resp, stale_keys = await asyncio.to_thread(
+                _build_stock_options_response_off_thread,
+                max_cost=max_cost,
+                move_source="fixed",
+                limit_page=True,
+                **build_kwargs,
+            )
+            if market_open_now and has_token:
+                refresh_keys = list(stale_keys)
+                for r in resp.rows[:page_size]:
+                    if r.instrument_key:
+                        _QUOTE_META_BY_KEY[r.instrument_key] = (r.symbol, r.expiry, r.strike, r.option_type)
+                        if r.oi is None or r.last_trade_time is None or r.is_old:
+                            refresh_keys.append(r.instrument_key)
+                if refresh_keys:
+                    _schedule_quote_refresh(status["token"], refresh_keys)
+            _STOCK_RESPONSE_CACHE[cache_key] = (time.monotonic(), resp)
+            return resp
+
+        # SELL or historical move: one preview build off-thread, then margin/history, then final build
+        preview_kwargs = dict(build_kwargs)
+        preview_kwargs["classification"] = None if norm_side == "SELL" else classification
+        preview, stale_keys = await asyncio.to_thread(
+            _build_stock_options_response_off_thread,
+            max_cost=None if norm_side == "SELL" else max_cost,
+            move_source="fixed",
+            limit_page=False if norm_side == "SELL" else True,
+            **preview_kwargs,
+        )
+
+        if market_open_now and has_token:
+            refresh_keys = list(stale_keys)
+            for r in preview.rows[:page_size]:
+                if r.instrument_key:
+                    _QUOTE_META_BY_KEY[r.instrument_key] = (r.symbol, r.expiry, r.strike, r.option_type)
+                    if r.oi is None or r.last_trade_time is None or r.is_old:
+                        refresh_keys.append(r.instrument_key)
+            if refresh_keys:
+                _schedule_quote_refresh(status["token"], refresh_keys)
+
+        if norm_move_source == "historical" and has_token:
             page_symbols = list({r.symbol for r in preview.rows[:page_size]})
             for sym in page_symbols:
                 entry = stock_poller.universe.stocks.get(sym)
@@ -3412,7 +3606,7 @@ async def _build_stock_options_response_with_margins(
                     )
 
         if norm_side == "SELL":
-            # Filter by BE % >= BE Min first (needs no margin), then fetch margin in batches of 20
+            # Filter by BE % >= BE Min first (needs no margin), then queue margin fetch
             candidates = [
                 r
                 for r in preview.rows
@@ -3425,8 +3619,8 @@ async def _build_stock_options_response_with_margins(
             ]
             items = [(r.instrument_key, r.lot_size) for r in candidates]
             margin_total = len(items)
-            if not status["token"] or status["needs_relogin"]:
-                margin_reason = "Market closed" if not is_market_open() else "Upstox not connected"
+            if not has_token:
+                margin_reason = "Market closed" if not market_open_now else "Upstox not connected"
             elif items:
                 db.commit()  # release the database connection while waiting on Upstox
                 found, still_loading = await queued_sell_margins(
@@ -3456,44 +3650,37 @@ async def _build_stock_options_response_with_margins(
                                 fetched_at=now_utc,
                             )
                     db.commit()
+                    _STOCK_RESPONSE_CACHE.clear()
                 elif margin_reason is None and items:
-                    margin_reason = "Market closed" if not is_market_open() else "Margin API failed"
+                    margin_reason = "Market closed" if not market_open_now else "Margin API failed"
 
-    return _build_stock_options_response(
-        db=db,
-        symbol=symbol,
-        expiry=expiry,
-        target_price=target_price,
-        spot_override=spot_override,
-        default_move_pct=default_move_pct,
-        index_default_move_pct=index_default_move_pct,
-        target_mode=target_mode,
-        extra_move_pct=extra_move_pct,
-        be_min=be_min,
-        be_max=be_max,
-        roi_min=roi_min,
-        option_type=option_type,
-        max_strike=max_strike,
-        max_cost=max_cost,
-        min_ltp=min_ltp,
-        min_oi=min_oi,
-        stale_minutes=stale_minutes,
-        include_charges=include_charges,
-        move_source=norm_move_source,
-        historical_moves=historical_moves,
-        classification=classification,
-        side=side,
-        sell_scenario=sell_scenario,
-        search=search,
-        sort=sort,
-        page=page,
-        page_size=page_size,
-        span_margins=span_margins,
-        margin_reason=margin_reason,
-        margin_fetching=margin_fetching,
-        margin_fetched=margin_fetched,
-        margin_total=margin_total,
-    )
+        resp, _ = await asyncio.to_thread(
+            _build_stock_options_response_off_thread,
+            max_cost=max_cost,
+            move_source=norm_move_source,
+            historical_moves=historical_moves,
+            span_margins=span_margins,
+            margin_reason=margin_reason,
+            margin_fetching=margin_fetching,
+            margin_fetched=margin_fetched,
+            margin_total=margin_total,
+            limit_page=True,
+            **build_kwargs,
+        )
+        return resp
+
+    if norm_side == "BUY" and norm_move_source == "fixed":
+        inflight = _INFLIGHT_STOCK_BUILDS.get(cache_key)
+        if inflight is None or inflight.done():
+            inflight = asyncio.create_task(_compute_once())
+            _INFLIGHT_STOCK_BUILDS[cache_key] = inflight
+        try:
+            return await inflight
+        finally:
+            if _INFLIGHT_STOCK_BUILDS.get(cache_key) is inflight and inflight.done():
+                _INFLIGHT_STOCK_BUILDS.pop(cache_key, None)
+
+    return await _compute_once()
 
 
 @app.get("/api/stocks/options", response_model=StockOptionsResponse)
@@ -3629,6 +3816,7 @@ def clear_stock_options(symbol: Optional[str] = Query(default=None), db: Session
         query = query.filter(StockOptionRow.symbol == symbol.strip().upper())
     deleted = query.delete()
     db.commit()
+    _STOCK_RESPONSE_CACHE.clear()
     return {"deleted": deleted}
 
 
