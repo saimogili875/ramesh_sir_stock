@@ -75,7 +75,7 @@ A local-first Nifty options analytics dashboard and trade journal built with **P
    - `HOT_MAX_STOCKS=10` (maximum number of top-ROI qualified stocks promoted to the HOT tier)
    - `MIN_LTP=1.0`, `MIN_OI=0`, `STALE_MINUTES=15` (data-quality filters)
    - `ROI_WARN_PCT=300` (flags unrealistic target ROI above this %)
-   - `CHARGES_BROKERAGE_PER_ORDER=20.0`, `CHARGES_RATE_PCT=0.1` (estimated BUY charges model)
+   - `CHARGES_BROKERAGE_PER_ORDER=20.0`, `CHARGES_STT_SELL_PCT=0.15`, `CHARGES_NSE_TXN_PCT=0.03553`, `CHARGES_SEBI_PCT=0.0001`, `CHARGES_STAMP_BUY_PCT=0.003`, `CHARGES_GST_PCT=18.0` (statutory charges model)
    - `UPSTOX_API_KEY=...`
    - `UPSTOX_API_SECRET=...`
    - `UPSTOX_REDIRECT_URI=http://127.0.0.1:8000/auth/callback`

@@ -236,7 +236,7 @@ def _get_dashboard_summary(
             net_roi_raw = net_prof_raw / margin * 100.0
             net_roi_val = round(net_roi_raw, 2)
 
-        is_old = is_price_old(r.updated_at, stale_minutes=settings.stale_minutes)
+        is_old = is_price_old(r.ltp_updated_at or r.updated_at, stale_minutes=settings.stale_minutes)
         roi_warn = bool(metrics["roi_pct"] is not None and metrics["roi_pct"] > settings.roi_warn_pct)
         cls = classify_option(
             b_pct_raw,

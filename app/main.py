@@ -2456,6 +2456,136 @@ def _build_stock_options_response_off_thread(**kwargs) -> tuple[StockOptionsResp
         _close_db_session(t_db)
 
 
+def _sort_stock_rows(rows: list[StockOptionRowComputed], sort: str) -> None:
+    """Sort stock option rows in-place across all rows before paging; None values always go last."""
+    sort_key = (sort or "classification").strip().lower()
+    if sort_key in ("be_pct", "be_pct_desc"):
+        rows.sort(
+            key=lambda row: (
+                row.be_pct is None,
+                -(row.be_pct if row.be_pct is not None else 0.0),
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key == "be_pct_asc":
+        rows.sort(
+            key=lambda row: (
+                row.be_pct is None,
+                row.be_pct if row.be_pct is not None else 0.0,
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key in ("roi_pct", "roi_pct_desc"):
+        rows.sort(
+            key=lambda row: (
+                row.roi_pct is None,
+                -(row.roi_pct if row.roi_pct is not None else 0.0),
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key == "roi_pct_asc":
+        rows.sort(
+            key=lambda row: (
+                row.roi_pct is None,
+                row.roi_pct if row.roi_pct is not None else 0.0,
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key in ("net_roi_pct", "net_roi_pct_desc"):
+        rows.sort(
+            key=lambda row: (
+                row.net_roi_pct is None,
+                -(row.net_roi_pct if row.net_roi_pct is not None else 0.0),
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key == "net_roi_pct_asc":
+        rows.sort(
+            key=lambda row: (
+                row.net_roi_pct is None,
+                row.net_roi_pct if row.net_roi_pct is not None else 0.0,
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key in ("net_profit", "net_profit_desc"):
+        rows.sort(
+            key=lambda row: (
+                row.net_profit is None,
+                -(row.net_profit if row.net_profit is not None else 0.0),
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key == "net_profit_asc":
+        rows.sort(
+            key=lambda row: (
+                row.net_profit is None,
+                row.net_profit if row.net_profit is not None else 0.0,
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key in ("margin", "margin_asc"):
+        rows.sort(
+            key=lambda row: (
+                row.margin is None,
+                row.margin if row.margin is not None else 0.0,
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key == "margin_desc":
+        rows.sort(
+            key=lambda row: (
+                row.margin is None,
+                -(row.margin if row.margin is not None else 0.0),
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+    elif sort_key in ("symbol", "symbol_asc"):
+        rows.sort(key=lambda row: (row.symbol, row.expiry, row.strike, row.option_type))
+    else:
+        rows.sort(
+            key=lambda row: (
+                _CLASSIFICATION_RANK.get(row.classification, 3),
+                1 if row.is_old else 0,
+                -(row.volume if row.volume is not None else -1),
+                -(row.oi if row.oi is not None else -1),
+                row.symbol,
+                row.expiry,
+                row.strike,
+                row.option_type,
+            )
+        )
+
+
 def _compute_best_kpis(
     rows: list[StockOptionRowComputed],
 ) -> tuple[Optional[float], Optional[str], Optional[float], Optional[str]]:
@@ -2466,7 +2596,7 @@ def _compute_best_kpis(
     best_net_profit_label: Optional[str] = None
 
     for row in rows:
-        if row.is_old or row.roi_warn:
+        if row.is_old or row.roi_warn or row.price_quality == "SUSPECT":
             continue
         strike_str = str(int(row.strike)) if row.strike == int(row.strike) else str(row.strike)
         label = f"{row.symbol} {strike_str} {row.option_type}"
@@ -2847,28 +2977,7 @@ def _build_stock_options_response(
     stock_poller.qualified_symbols = set(ranked_qualified[: max(0, settings.hot_max_stocks)])
     total_matching = len(computed_rows)
 
-    sort_key = (sort or "classification").strip().lower()
-    if sort_key == "be_pct":
-        computed_rows.sort(key=lambda row: (-(row.be_pct if row.be_pct is not None else -1.0), row.symbol, row.strike))
-    elif sort_key == "roi_pct":
-        computed_rows.sort(key=lambda row: (-(row.roi_pct if row.roi_pct is not None else -1e9), row.symbol, row.strike))
-    elif sort_key == "margin":
-        computed_rows.sort(key=lambda row: (row.margin if row.margin is not None else 1e12, row.symbol, row.strike))
-    elif sort_key == "symbol":
-        computed_rows.sort(key=lambda row: (row.symbol, row.expiry, row.strike, row.option_type))
-    else:
-        computed_rows.sort(
-            key=lambda row: (
-                _CLASSIFICATION_RANK.get(row.classification, 3),
-                1 if row.is_old else 0,
-                -(row.volume if row.volume is not None else -1),
-                -(row.oi if row.oi is not None else -1),
-                row.symbol,
-                row.expiry,
-                row.strike,
-                row.option_type,
-            )
-        )
+    _sort_stock_rows(computed_rows, sort)
 
     if classification:
         allowed = {c.strip().upper() for c in classification.split(",") if c.strip()}
@@ -3385,24 +3494,7 @@ async def _build_stock_historical_response(
         allowed = {c.strip().upper() for c in classification.split(",") if c.strip()}
         computed_rows = [r for r in computed_rows if r.classification in allowed]
 
-    cls_rank = {"QUALIFIED": 0, "PARTIAL": 1, "REJECTED": 2, "NO DATA": 3}
-    if sort == "roi_pct":
-        computed_rows.sort(key=lambda r: (-(r.roi_pct if r.roi_pct is not None else -1e9), r.symbol, r.strike))
-    elif sort == "be_pct":
-        computed_rows.sort(key=lambda r: (-(r.be_pct if r.be_pct is not None else -1e9), r.symbol, r.strike))
-    else:
-        computed_rows.sort(
-            key=lambda r: (
-                cls_rank.get(r.classification, 9),
-                -(
-                    r.net_roi_pct
-                    if r.net_roi_pct is not None
-                    else (r.roi_pct if r.roi_pct is not None else -1e9)
-                ),
-                r.symbol,
-                r.strike,
-            )
-        )
+    _sort_stock_rows(computed_rows, sort)
 
     best_roi_pct, best_roi_label, best_net_profit, best_net_profit_label = _compute_best_kpis(computed_rows)
     total_rows = len(computed_rows)

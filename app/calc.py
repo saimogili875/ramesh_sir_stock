@@ -268,7 +268,6 @@ def estimate_roundtrip_charges(
     entry_amount: Optional[float],
     exit_amount: Optional[float],
     brokerage_per_order: float = 20.0,
-    rate_pct: float = 0.1,
     *,
     side: str = "BUY",
     stt_sell_pct: float = 0.15,

@@ -197,7 +197,7 @@ def test_two_ws_clients_cause_only_one_upstox_fetch_per_poll_cycle(client: TestC
     poller.last_fetch_time = None
     poller.last_warning = None
     poller.needs_relogin = False
-    poller.backoff_seconds = 1.0
+    poller.backoff_seconds = 5.0
 
     async def fake_exchange(code: str):
         return "daily-token-123"

@@ -139,14 +139,18 @@
       <input id="stock-min-oi" type="number" step="100" min="0" value="{{ default_min_oi|default(0) }}" />
     </label>
 
-    <label class="field hidden">
+    <label class="field">
       <span>Sort</span>
       <select id="stock-sort-select">
         <option value="classification">Class</option>
-        <option value="be_pct">BE %</option>
-        <option value="roi_pct">ROI %</option>
-        <option value="margin">Margin</option>
-        <option value="symbol">Stock</option>
+        <option value="be_pct_asc">BE %: Low to High</option>
+        <option value="be_pct_desc">BE %: High to Low</option>
+        <option value="roi_pct_desc">ROI %: High to Low</option>
+        <option value="roi_pct_asc">ROI %: Low to High</option>
+        <option value="net_roi_pct_desc">Net ROI %: High to Low</option>
+        <option value="net_profit_desc">Net Profit: High to Low</option>
+        <option value="margin_asc">Cost / Margin: Low to High</option>
+        <option value="symbol_asc">Stock: A to Z</option>
       </select>
     </label>
 
@@ -325,12 +329,12 @@
           <th>CE/PE</th>
           <th class="num">LTP</th>
           <th class="num">BE</th>
-          <th class="num" title="Move needed to break even. Negative = already in the money.">BE %</th>
-          <th id="stock-th-roi" class="num" title="ROI = (value at target - LTP) / LTP. Value at target = intrinsic value only.">ROI % @ target</th>
+          <th id="stock-th-be" class="num sortable-th" data-sort-col="be_pct" title="Move needed to break even. Negative = already in the money.">BE %</th>
+          <th id="stock-th-roi" class="num sortable-th" data-sort-col="roi_pct" title="ROI = (value at target - LTP) / LTP. Value at target = intrinsic value only.">ROI % @ target</th>
           <th class="num" title="(value at target - LTP) * lot size">Profit @ target (₹)</th>
-          <th class="num" title="Net ROI % after entry + exit charges">Net ROI %</th>
-          <th class="num" title="Net Profit after entry + exit charges">Net Profit (₹)</th>
-          <th id="stock-th-margin" class="num" title="Maximum loss for a buyer">Cost (premium x lot)</th>
+          <th id="stock-th-net-roi" class="num sortable-th" data-sort-col="net_roi_pct" title="Net ROI % after entry + exit charges">Net ROI %</th>
+          <th id="stock-th-net-profit" class="num sortable-th" data-sort-col="net_profit" title="Net Profit after entry + exit charges">Net Profit (₹)</th>
+          <th id="stock-th-margin" class="num sortable-th" data-sort-col="margin" title="Maximum loss for a buyer">Cost (premium x lot)</th>
           <th>Class</th>
           <th title="Add or remove from Default Watchlist">★</th>
         </tr>

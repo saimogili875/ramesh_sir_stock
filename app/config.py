@@ -53,7 +53,6 @@ class Settings:
     stale_minutes: int = int(os.getenv("STALE_MINUTES", "15"))
     roi_warn_pct: float = float(os.getenv("ROI_WARN_PCT", "300"))
     charges_brokerage_per_order: float = float(os.getenv("CHARGES_BROKERAGE_PER_ORDER", "20.0"))
-    charges_rate_pct: float = float(os.getenv("CHARGES_RATE_PCT", "0.1"))
     charges_stt_sell_pct: float = float(os.getenv("CHARGES_STT_SELL_PCT", "0.15"))
     charges_nse_txn_pct: float = float(os.getenv("CHARGES_NSE_TXN_PCT", "0.03553"))
     charges_sebi_pct: float = float(os.getenv("CHARGES_SEBI_PCT", "0.0001"))

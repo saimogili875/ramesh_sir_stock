@@ -41,6 +41,48 @@
   const sellScenarioNote = document.getElementById("stock-sell-scenario-note");
   const thRoi = document.getElementById("stock-th-roi");
   const thMargin = document.getElementById("stock-th-margin");
+  const sortableHeaders = document.querySelectorAll("th[data-sort-col]");
+  let currentSort = sortSelect ? sortSelect.value : "classification";
+
+  const HEADER_LABELS = {
+    be_pct: "BE %",
+    net_roi_pct: "Net ROI %",
+    net_profit: "Net Profit (₹)",
+  };
+
+  function setSortValue(nextSort) {
+    currentSort = nextSort || "classification";
+    if (!sortSelect) return;
+    const hasOpt = Array.from(sortSelect.options).some((o) => o.value === currentSort);
+    if (!hasOpt) {
+      const opt = document.createElement("option");
+      opt.value = currentSort;
+      opt.textContent = currentSort.replace(/_/g, " ").toUpperCase();
+      sortSelect.appendChild(opt);
+    }
+    sortSelect.value = currentSort;
+  }
+
+  function renderSortArrows() {
+    sortableHeaders.forEach((th) => {
+      const col = th.dataset.sortCol;
+      let base = HEADER_LABELS[col];
+      if (col === "roi_pct") base = selectedSide === "SELL" ? "ROI % (on margin)" : "ROI % @ target";
+      if (col === "margin") base = selectedSide === "SELL" ? "Margin (blocked)" : "Cost (premium x lot)";
+      const isAsc = currentSort === `${col}_asc` || (col === "margin" && currentSort === "margin");
+      const isDesc =
+        currentSort === `${col}_desc` ||
+        (col !== "margin" && currentSort === col);
+      th.classList.toggle("sort-active", isAsc || isDesc);
+      if (isAsc) {
+        th.textContent = `${base} ▲`;
+      } else if (isDesc) {
+        th.textContent = `${base} ▼`;
+      } else {
+        th.textContent = base;
+      }
+    });
+  }
 
   const applyBtn = document.getElementById("stock-apply-btn");
   const includePartialCheckbox = document.getElementById("stock-include-partial");
@@ -115,7 +157,7 @@
         beMax: beMaxInput ? beMaxInput.value : "",
         roiMin: roiMinInput ? roiMinInput.value : "",
         pageSize: pageSizeSelect ? pageSizeSelect.value : "50",
-        sort: sortSelect ? sortSelect.value : "classification",
+        sort: currentSort || (sortSelect ? sortSelect.value : "classification"),
         search: searchInput ? searchInput.value : "",
         maxCost: maxCostInput ? maxCostInput.value : "",
         minLtp: minLtpInput ? minLtpInput.value : "",
@@ -156,7 +198,7 @@
       if (beMaxInput && saved.beMax !== undefined) beMaxInput.value = saved.beMax;
       if (roiMinInput && saved.roiMin !== undefined && saved.roiMin !== "") roiMinInput.value = saved.roiMin;
       if (pageSizeSelect && saved.pageSize) pageSizeSelect.value = saved.pageSize;
-      if (sortSelect && saved.sort) sortSelect.value = saved.sort;
+      if (saved.sort) setSortValue(saved.sort);
       if (searchInput && saved.search !== undefined) searchInput.value = saved.search;
       if (maxCostInput && saved.maxCost !== undefined) maxCostInput.value = saved.maxCost;
       if (minLtpInput && saved.minLtp !== undefined && saved.minLtp !== "") minLtpInput.value = saved.minLtp;
@@ -393,7 +435,7 @@
     params.set("option_type", selectedType);
     params.set("side", selectedSide);
     if (sellScenarioSelect) params.set("sell_scenario", sellScenarioSelect.value || "flat");
-    params.set("sort", sortSelect.value || "classification");
+    params.set("sort", currentSort || sortSelect.value || "classification");
     params.set("page", String(currentPage));
     params.set("page_size", String(pageSizeSelect.value || "50"));
     if (selectedClass !== "ALL") params.set("classification", selectedClass);
@@ -670,8 +712,8 @@
       row.roi_pct === null || row.roi_pct === undefined
         ? "num"
         : row.roi_pct >= 0
-        ? "num pos"
-        : "num neg";
+          ? "num pos"
+          : "num neg";
     if (cells[8].className !== roiClass) cells[8].className = roiClass;
     const roiKey = `${row.roi_pct}|${row.target_used}|${row.roi_warn}|${row.thin_edge}`;
     setCompositeCell(
@@ -712,8 +754,8 @@
       row.profit_at_target === null || row.profit_at_target === undefined
         ? "num"
         : row.profit_at_target >= 0
-        ? "num pos"
-        : "num neg";
+          ? "num pos"
+          : "num neg";
     const profText =
       row.profit_at_target !== null && row.profit_at_target !== undefined
         ? (row.profit_at_target >= 0 ? "₹" : "-₹") + fmtNum(Math.abs(row.profit_at_target), 2)
@@ -725,8 +767,8 @@
       row.net_roi_pct === null || row.net_roi_pct === undefined
         ? "num"
         : row.net_roi_pct >= 0
-        ? "num pos"
-        : "num neg";
+          ? "num pos"
+          : "num neg";
     const netRoiText =
       row.net_roi_pct !== null && row.net_roi_pct !== undefined ? fmtNum(row.net_roi_pct, 2) + "%" : "No data";
     setCellText(cells[10], netRoiText, netRoiClass, allowFlash);
@@ -736,8 +778,8 @@
       row.net_profit === null || row.net_profit === undefined
         ? "num"
         : row.net_profit >= 0
-        ? "num pos"
-        : "num neg";
+          ? "num pos"
+          : "num neg";
     const netProfText =
       row.net_profit !== null && row.net_profit !== undefined
         ? (row.net_profit >= 0 ? "₹" : "-₹") + fmtNum(Math.abs(row.net_profit), 2)
@@ -938,7 +980,7 @@
     let bestProfitRow = null;
     let bestProfitVal = -Infinity;
     for (const r of rows) {
-      if (r.is_old || r.roi_warn) continue;
+      if (r.is_old || r.roi_warn || r.price_quality === "SUSPECT") continue;
       if (r.roi_pct !== null && r.roi_pct !== undefined) {
         if (!bestRoiRow || r.roi_pct > bestRoiRow.roi_pct) bestRoiRow = r;
       }
@@ -1065,7 +1107,7 @@
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ symbols: syms }),
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   function applyPayload(data) {
@@ -1077,15 +1119,14 @@
 
     const isSell = (data.side || selectedSide) === "SELL";
     if (thRoi) {
-      thRoi.textContent = isSell ? "ROI % (on margin)" : "ROI % @ target";
       thRoi.title = isSell
         ? "Return on blocked SELL margin at target price"
         : "ROI = (value at target - LTP) / LTP. Value at target = intrinsic value only.";
     }
     if (thMargin) {
-      thMargin.textContent = isSell ? "Margin (blocked)" : "Cost (premium x lot)";
       thMargin.title = isSell ? "Blocked SPAN + exposure margin" : "Maximum loss for a buyer";
     }
+    renderSortArrows();
     if (moveHistOpt) {
       const avail = Boolean(data.historical_moves_available);
       moveHistOpt.disabled = !avail;
@@ -1351,8 +1392,30 @@
   });
 
   sortSelect.addEventListener("change", () => {
+    setSortValue(sortSelect.value);
+    renderSortArrows();
     currentPage = 1;
     applyAndReconnect();
+  });
+
+  sortableHeaders.forEach((th) => {
+    th.addEventListener("click", () => {
+      const col = th.dataset.sortCol;
+      if (!col) return;
+      const defaultDir = col === "be_pct" || col === "margin" ? "asc" : "desc";
+      let nextSort;
+      if (currentSort === `${col}_asc` || (col === "margin" && currentSort === "margin")) {
+        nextSort = `${col}_desc`;
+      } else if (currentSort === `${col}_desc` || (col !== "margin" && currentSort === col)) {
+        nextSort = `${col}_asc`;
+      } else {
+        nextSort = `${col}_${defaultDir}`;
+      }
+      setSortValue(nextSort);
+      renderSortArrows();
+      currentPage = 1;
+      applyAndReconnect();
+    });
   });
 
   if (sellScenarioSelect) {
@@ -1683,8 +1746,9 @@
     .then((wl) => {
       if (wl && wl.starred_keys) starredKeys = new Set(wl.starred_keys);
     })
-    .catch(() => {});
+    .catch(() => { });
   restoreFilters();
+  renderSortArrows();
   loadStocks().then(() => {
     if (initialAuthBanner) {
       showAlert(initialAuthBanner.msg, initialAuthBanner.kind);
